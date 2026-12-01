@@ -114,7 +114,12 @@ export interface Interface {
   ) => Effect.Effect<typeof ManagedSkill.Receipt.Type, ManagedSkill.Error>
 }
 
-const add = Effect.fnUntraced(function* (state: State, match: string, events: EventV2Bridge.Service["Service"]) {
+const add = Effect.fnUntraced(function* (
+  state: State,
+  match: string,
+  events: EventV2Bridge.Service["Service"],
+  opts?: { bundledRoot?: string },
+) {
   const md = yield* Effect.tryPromise({
     try: () => ConfigMarkdown.parse(match),
     catch: (err) => err,
@@ -134,10 +139,17 @@ const add = Effect.fnUntraced(function* (state: State, match: string, events: Ev
 
   if (!isSkillFrontmatter(md.data)) return
 
-  if (state.skills[md.data.name]) {
+  const existing = state.skills[md.data.name]
+  const overridesFallback =
+    existing !== undefined &&
+    (existing.location === "<built-in>" ||
+      (opts?.bundledRoot !== undefined &&
+        (existing.location === opts.bundledRoot || existing.location.startsWith(opts.bundledRoot + path.sep))))
+
+  if (existing && !overridesFallback) {
     yield* Effect.logWarning("duplicate skill name", {
       name: md.data.name,
-      existing: state.skills[md.data.name].location,
+      existing: existing.location,
       duplicate: match,
     })
   }
@@ -248,13 +260,28 @@ const loadSkills = Effect.fnUntraced(function* (
   state: State,
   discovered: DiscoveryState,
   events: EventV2Bridge.Service["Service"],
+  opts?: { bundledRoot?: string },
 ) {
-  yield* Effect.forEach(discovered.matches, (match) => add(state, match, events), {
+  yield* Effect.forEach(discovered.matches, (match) => add(state, match, events, opts), {
     concurrency: "unbounded",
     discard: true,
   })
 
   yield* Effect.logInfo("init", { count: Object.keys(state.skills).length })
+})
+
+const discoverBundledSkills = Effect.fnUntraced(function* (fsys: FSUtil.Interface) {
+  const raw = process.env.CM_BUNDLED_SKILLS_DIR
+  if (!raw) return undefined
+  const root = path.resolve(raw)
+  if (!(yield* fsys.isDir(root))) return undefined
+  const state: ScanState = { matches: new Set(), dirs: new Set() }
+  yield* scan(state, root, SKILL_PATTERN, { scope: "bundled" })
+  return {
+    root,
+    matches: Array.from(state.matches).toSorted(),
+    dirs: Array.from(state.dirs),
+  }
 })
 
 export class Service extends Context.Service<Service, Interface>()("@opencode/Skill") {}
@@ -293,7 +320,15 @@ const layer = Layer.effect(
           location: "<built-in>",
           content: CUSTOMIZE_OPENCODE_SKILL_BODY,
         }
-        yield* loadSkills(s, yield* InstanceState.get(discovered), events)
+        // Load bundled skills before user/project/config disk discovery so user copies always win.
+        const bundled = yield* discoverBundledSkills(fsys)
+        if (bundled) {
+          yield* Effect.forEach(bundled.matches, (match) => add(s, match, events, { bundledRoot: bundled.root }), {
+            concurrency: "unbounded",
+            discard: true,
+          })
+        }
+        yield* loadSkills(s, yield* InstanceState.get(discovered), events, { bundledRoot: bundled?.root })
         return s
       }),
     )
@@ -338,7 +373,21 @@ const layer = Layer.effect(
         revision: ManagedSkill.digest(CUSTOMIZE_OPENCODE_SKILL_BODY),
       }
       const disk = list.filter((item) => item !== undefined)
-      return disk.some((item) => item.name === builtin.name) ? disk : [...disk, builtin]
+      const taken = new Set(disk.map((item) => item.name.toLowerCase()))
+      const bundledDiscovered = yield* discoverBundledSkills(fsys)
+      const bundledSnapshots = bundledDiscovered
+        ? (
+            yield* Effect.forEach(bundledDiscovered.matches, (location) =>
+              Effect.tryPromise({ try: () => ManagedSkill.snapshot(location), catch: managedError }).pipe(
+                Effect.catch(() => Effect.succeed(undefined)),
+              ),
+            )
+          )
+            .filter((item) => item !== undefined)
+            .filter((item) => !taken.has(item.name.toLowerCase()))
+        : []
+      const combined = [...disk, ...bundledSnapshots]
+      return combined.some((item) => item.name === builtin.name) ? combined : [...combined, builtin]
     })
     const catalog = Effect.fn("Skill.catalog")(function* () {
       return (yield* fresh()).map(({ name, description, source, revision }) => ({

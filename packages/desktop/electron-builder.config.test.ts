@@ -252,3 +252,12 @@ for (const channel of ["beta", "prod"] as const) {
     expect(config.pkg).toBeUndefined()
   })
 }
+
+test("packages bundled skills outside app.asar via extraResources", async () => {
+  const { default: config } = await import("./electron-builder.config.ts?bundled-skills")
+  expect(config.files).toContain("!resources/bundled-skills{,/**/*}")
+  expect(config.extraResources).toContainEqual({
+    from: "resources/bundled-skills",
+    to: "bundled-skills",
+  })
+})

@@ -582,4 +582,102 @@ description: A skill in the .opencode/skills directory.
       { git: true },
     ),
   )
+
+  it.live("discovers bundled skills, lets user copies win, preserves user skills config, and enforces read-only", () =>
+    provideTmpdirInstance(
+      (dir) =>
+        Effect.gen(function* () {
+          const bundledRoot = path.join(dir, "bundled-skills")
+          const userCustomRoot = path.join(dir, "custom-user-skills")
+          yield* Effect.promise(() =>
+            Promise.all([
+              Bun.write(
+                path.join(bundledRoot, "alpha", "SKILL.md"),
+                `---
+name: alpha
+description: Bundled alpha skill.
+---
+
+# Bundled Alpha
+`,
+              ),
+              Bun.write(
+                path.join(bundledRoot, "beta", "SKILL.md"),
+                `---
+name: beta
+description: Bundled beta skill.
+---
+
+# Bundled Beta
+`,
+              ),
+              Bun.write(
+                path.join(dir, ".agents", "skills", "alpha", "SKILL.md"),
+                `---
+name: alpha
+description: User override alpha skill.
+---
+
+# User Alpha
+`,
+              ),
+              Bun.write(
+                path.join(userCustomRoot, "gamma", "SKILL.md"),
+                `---
+name: gamma
+description: User configured path skill.
+---
+
+# User Gamma
+`,
+              ),
+              Bun.write(path.join(dir, "opencode.json"), JSON.stringify({ skills: { paths: [userCustomRoot] } })),
+            ]),
+          )
+
+          const prevBundled = process.env.CM_BUNDLED_SKILLS_DIR
+          process.env.CM_BUNDLED_SKILLS_DIR = bundledRoot
+          try {
+            const skill = yield* Skill.Service
+            const all = (yield* skill.all()).filter((s) => s.location !== "<built-in>")
+            expect(all.map((s) => s.name).toSorted()).toEqual(["alpha", "beta", "gamma"])
+            // User copy in .agents/skills wins over bundled alpha with no duplicate.
+            const alpha = all.find((s) => s.name === "alpha")
+            expect(alpha?.description).toBe("User override alpha skill.")
+            expect(alpha?.location).toContain(path.join(".agents", "skills", "alpha", "SKILL.md"))
+
+            // Managed catalog also lists all three with no duplicates.
+            const catalog = (yield* skill.catalog()).filter((s) => s.name !== "customize-opencode")
+            expect(catalog.map((s) => s.name).toSorted()).toEqual(["alpha", "beta", "gamma"])
+            expect(catalog.filter((s) => s.name === "alpha")).toHaveLength(1)
+            expect(catalog.find((s) => s.name === "alpha")?.description).toBe("User override alpha skill.")
+
+            // Bundled beta is read-only external in managed skill flow.
+            const betaEntry = catalog.find((s) => s.name === "beta")!
+            const readBeta = yield* skill.manage({ action: "read", selected: betaEntry })
+            expect(readBeta.scope).toBe("external")
+            expect(readBeta.editable).toBe(false)
+
+            const editExit = yield* Effect.exit(
+              skill.manage({
+                action: "review",
+                selected: betaEntry,
+                operation: "edit",
+                draft: {
+                  name: "beta",
+                  description: "Attempt edit",
+                  instructions: "Cannot edit",
+                  scope: "global",
+                },
+              }),
+            )
+            expect(editExit._tag).toBe("Failure")
+          } finally {
+            if (prevBundled === undefined) delete process.env.CM_BUNDLED_SKILLS_DIR
+            else process.env.CM_BUNDLED_SKILLS_DIR = prevBundled
+          }
+        }),
+      { git: true },
+    ),
+  )
 })

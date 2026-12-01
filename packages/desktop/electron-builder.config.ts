@@ -78,6 +78,7 @@ const getBase = (appId: string): Configuration => ({
     "!resources/opencode-cli*",
     "!resources/cli{,/**/*}",
     "!resources/cm-ae{,/**/*}",
+    "!resources/bundled-skills{,/**/*}",
     ...(branded && process.platform === "darwin"
       ? ["!resources/macos/pkg-scripts{,/**/*}", "!resources/macos/pkg-conclusion.txt"]
       : []),
@@ -134,6 +135,10 @@ const getBase = (appId: string): Configuration => ({
       from: "resources/cm-ae",
       to: "cm-ae",
       filter: [...CM_AE_STAGE_FILES],
+    },
+    {
+      from: "resources/bundled-skills",
+      to: "bundled-skills",
     },
     // native/ is produced by `bun run native:build` and is not committed. electron-builder treats a
     // missing extraResources source as a hard error, so only declare it when it is actually present.
