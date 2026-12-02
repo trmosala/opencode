@@ -398,7 +398,9 @@ function createServerNotificationState(input: {
       if (session?.parentID) return
 
       const viewed = viewedInCurrentSession(directory, sessionID)
-      if (!viewed && settings.sounds.errorsEnabled()) {
+      // The selected session only counts as seen while the window has focus; otherwise alert.
+      const alert = !viewed || (typeof document !== "undefined" && !document.hasFocus())
+      if (alert && settings.sounds.errorsEnabled()) {
         void playSoundById(settings.sounds.errors())
       }
 
@@ -414,7 +416,7 @@ function createServerNotificationState(input: {
         session?.title ??
         (typeof error === "string" ? error : language.t("notification.session.error.fallbackDescription"))
       const href = sessionID ? `/${base64Encode(directory)}/session/${sessionID}` : `/${base64Encode(directory)}`
-      if (!viewed && settings.notifications.errors()) {
+      if (alert && settings.notifications.errors()) {
         void platform.notify(language.t("notification.session.error.title"), description, () => input.navigate(href))
       }
     })

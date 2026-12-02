@@ -1731,6 +1731,104 @@ describe("OpenCode 2.2.5 compaction, title, summary, and reasoning handling", ()
     expect(reasoning).toBe("Evaluating request.\n\nCheck the config first.")
     expect(content).toBe("Here is the explanation.")
   })
+
+  test("streams an indented answer after a thought without corrupting the stream cursor", async () => {
+    const text = "<think>plan</think>\n    indented answer ending spaces."
+    const response = fakeResponse()
+    await withNoRunLogs(() =>
+      handleChatCompletions(
+        { headers: {} },
+        response,
+        { ...body(user("explain")), stream: true },
+        {
+          bridge: {
+            hasSession: () => false,
+            run: async (_prompt, options) => {
+              options.onProgress?.({ seq: 1, finalText: "<think>plan</think>\n    indented answer ending", finalThinking: "" })
+              options.onProgress?.({ seq: 2, finalText: text, finalThinking: "" })
+              return bridgeRun(text)
+            },
+          },
+        },
+      ),
+    )
+
+    const deltas = response.body
+      .split("\n\n")
+      .filter((chunk) => chunk.startsWith("data: ") && !chunk.includes("[DONE]"))
+      .map((chunk) => JSON.parse(chunk.slice(6)).choices?.[0]?.delta || {})
+    expect(deltas.map((d) => d.content || "").join("")).toBe("    indented answer ending spaces.")
+    expect(deltas.map((d) => d.reasoning_content || "").join("")).toBe("plan")
+  })
+
+  test("keeps <think> tags inside code fences as answer text", () => {
+    const content = "Use this prompt:\n```xml\n<think>sample reasoning</think>\n```\nDone."
+    expect(extractReasoningFromMessage({ content })).toEqual({ content })
+  })
+
+  test("keeps the rest of the reasoning when finalThinking starts with a newline", async () => {
+    const response = fakeResponse()
+    await withNoRunLogs(() =>
+      handleChatCompletions(
+        { headers: {} },
+        response,
+        { ...body(user("explain")), stream: true },
+        {
+          bridge: {
+            hasSession: () => false,
+            run: async (_prompt, options) => {
+              options.onProgress?.({ seq: 1, finalText: "", finalThinking: "\nStep one." })
+              return bridgeRun("Answer.", { finalThinking: "\nStep one. Step two." })
+            },
+          },
+        },
+      ),
+    )
+
+    const deltas = response.body
+      .split("\n\n")
+      .filter((chunk) => chunk.startsWith("data: ") && !chunk.includes("[DONE]"))
+      .map((chunk) => JSON.parse(chunk.slice(6)).choices?.[0]?.delta || {})
+    expect(deltas.map((d) => d.reasoning_content || "").join("")).toBe("\nStep one. Step two.")
+    expect(deltas.map((d) => d.content || "").join("")).toBe("Answer.")
+  })
+
+  test("does not parse or reopen a turn because of a tool call quoted inside a thought", async () => {
+    // Tags are assembled from pieces so this file never contains a literal tool-call block.
+    const tag = (name, attrs = "") => "<" + name + attrs + ">"
+    const close = (name) => "</" + name + ">"
+    const quoted = [
+      tag("function_calls"),
+      tag("invoke", ' id="c1" name="bash"'),
+      tag("parameter", ' name="command"') + "ls" + close("parameter"),
+      close("invoke"),
+      close("function_calls"),
+    ].join("\n")
+    const finalText = `${tag("think")}I could run\n${quoted}\nbut no tool is needed.${close("think")}\nDone.\nCM_TASK_COMPLETE_V1`
+    const requestBody = toolBody(user("Prepare the patch."))
+
+    expect(shouldRecoverIncompleteTask(requestBody, bridgeRun(finalText))).toBe(false)
+
+    const calls = []
+    const response = fakeResponse()
+    await withNoRunLogs(() =>
+      handleChatCompletions({ headers: {} }, response, requestBody, {
+        bridge: {
+          hasSession: () => false,
+          run: async (prompt) => {
+            calls.push(prompt)
+            return bridgeRun(finalText)
+          },
+        },
+      }),
+    )
+
+    expect(calls).toHaveLength(1)
+    const message = JSON.parse(response.body).choices[0].message
+    expect(message.tool_calls ?? []).toEqual([])
+    expect(message.content).toBe("Done.")
+    expect(message.reasoning_content).toContain("but no tool is needed.")
+  })
 })
 
 function captureError(kind) {

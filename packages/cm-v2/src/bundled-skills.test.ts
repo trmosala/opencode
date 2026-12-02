@@ -209,6 +209,36 @@ describe("cm-v2 bundled skills in features-plugin and ManagedSkills", () => {
     }
   })
 
+  test("a skill.use deny registered after the plugin still removes bundled skills after a refresh", async () => {
+    const root = await mkdtemp(path.join(tmpdir(), "cm-v2-bundled-policy-"))
+    try {
+      const workspace = path.join(root, "workspace")
+      const configDir = path.join(root, "config")
+      const bundledDir = path.join(root, "bundled-skills")
+      await mkdir(workspace, { recursive: true })
+      await mkdir(configDir, { recursive: true })
+      await writeSkill(bundledDir, "alpha", "alpha", "Bundled alpha", "# Bundled Alpha")
+      const beta = await writeSkill(bundledDir, "beta", "beta", "Bundled beta", "# Bundled Beta")
+
+      const host = createFakePluginHost({
+        directory: workspace,
+        configDirectory: configDir,
+        bundledSkillsDirectory: bundledDir,
+      })
+      await featuresPlugin.setup(host.ctx as any)
+      // Core activates opencode.config.policy after user plugins, so its transform registers later.
+      await host.ctx.skill.transform((editor: any) => editor.remove(beta.id))
+      await host.ctx.skill.reload()
+      expect(host.getSkills().map((s) => s.name)).toEqual(["alpha"])
+
+      // A refresh re-registers the plugin's late transform after the policy transform.
+      await host.client.rpc().refresh({})
+      expect(host.getSkills().map((s) => s.name)).toEqual(["alpha"])
+    } finally {
+      await rm(root, { recursive: true, force: true })
+    }
+  })
+
   test("discovers all 43 staged bundled skills in packages/desktop/resources/bundled-skills", async () => {
     const root = await mkdtemp(path.join(tmpdir(), "cm-v2-bundled-43-"))
     try {

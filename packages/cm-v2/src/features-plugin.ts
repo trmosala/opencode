@@ -10,6 +10,8 @@ import { ManagedSkill } from "../../opencode/src/skill/managed"
 import { Definition } from "../../opencode/src/schedule/definition"
 import { featuresRpc, scheduleRuntimeRpc } from "./features-rpc"
 
+type Snapshot = NonNullable<Awaited<ReturnType<typeof ManagedSkill.snapshot>>>
+
 export default {
   id: "cookiemonster.features",
   async setup(ctx) {
@@ -33,6 +35,9 @@ export default {
     const bundledRoot = bundledRoots.at(-1)
     const isBundledPath = (filepath: string) =>
       bundledRoots.some((root) => filepath === root || filepath.startsWith(root + path.sep))
+    // Bundled skills for the current refresh, read by both skill transforms below.
+    let bundledCandidates: Snapshot[] = []
+    let bundledSeed: Registration | undefined
     let transform: Registration | undefined
     let refreshing: Promise<unknown> = Promise.resolve()
     const load = async (external = true, selected: { name: string; source: string; revision: string }[] = []) => {
@@ -72,7 +77,7 @@ export default {
         ...managed.map((skill) => skill.name.toLowerCase()),
         ...list.filter((skill) => skill.path.startsWith("/builtin/")).map((skill) => skill.name.toLowerCase()),
       ])
-      const bundledCandidates = bundledAll.filter((skill) => !takenByManaged.has(skill.name.toLowerCase()))
+      bundledCandidates = bundledAll.filter((skill) => !takenByManaged.has(skill.name.toLowerCase()))
       const ordered = [...managed]
       for (const selection of selected) {
         if (
@@ -94,11 +99,21 @@ export default {
           throw new Error("Skill changed. Refresh and select it again.")
         if (!isBundledPath(matching[0].location)) ordered.push(matching[0])
       }
+      // Registered once, during plugin activation, so it stays ahead of core's post plugins, including
+      // opencode.config.policy: bundled skills seeded here pass through that transform's `skill.use` denies.
+      bundledSeed ??= await ctx.skill.transform((editor) => {
+        for (const skill of bundledCandidates) {
+          const parsed = SkillFile.parse(path.dirname(path.dirname(skill.location)), skill.location, skill.text)
+          if (parsed._tag === "Parsed" && !editor.get(parsed.skill.id)) editor.add(parsed.skill)
+        }
+      })
       await transform?.dispose()
       const activeBundled = new Set<string>()
-      // Register last: config transforms can be installed after initial plugin activation.
+      // Register last: config transforms can be installed after initial plugin activation. After a refresh
+      // this runs after opencode.config.policy, so it only re-adds bundled skills that survived that policy.
       transform = await ctx.skill.transform((editor) => {
         activeBundled.clear()
+        const survived = new Set(editor.list().filter((skill) => isBundledPath(skill.path)).map((skill) => skill.id))
         for (const skill of editor.list())
           if (
             isBundledPath(skill.path) ||
@@ -117,7 +132,7 @@ export default {
         const existingIds = new Set(editor.list().map((skill) => skill.id.toLowerCase()))
         for (const skill of bundledCandidates) {
           const parsed = SkillFile.parse(path.dirname(path.dirname(skill.location)), skill.location, skill.text)
-          if (parsed._tag !== "Parsed") continue
+          if (parsed._tag !== "Parsed" || !survived.has(parsed.skill.id)) continue
           if (existingNames.has(parsed.skill.name.toLowerCase()) || existingIds.has(parsed.skill.id.toLowerCase()))
             continue
           editor.add(parsed.skill)
