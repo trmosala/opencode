@@ -1,6 +1,7 @@
 import type { SessionMessageInfo } from "@opencode/client/promise"
 import type { AssistantMessage, Message, Part, SessionStatus, UserMessage } from "@opencode-ai/sdk/v2"
-import { createMemo, type Accessor } from "solid-js"
+import { collectIntermediateAssistantTextPartIDs } from "@opencode-ai/session-ui/thought-process"
+import { createMemo, untrack, type Accessor } from "solid-js"
 import { reuseTimelineRows } from "./row-reconciliation"
 import { Timeline, TimelineRow } from "./rows"
 
@@ -67,10 +68,31 @@ export function createTimelineProjection(input: {
     })
     return result
   })
+  // Derive intermediate thought part IDs from the stabilized row projection so streaming text
+  // deltas do not re-scan every turn, and text-part lookups remain O(1).
+  const intermediateThoughtPartIDs = createMemo((previous: Set<string> | undefined) => {
+    rows()
+    const assistants = assistantMessagesByParent()
+    const result = new Set<string>()
+    untrack(() => {
+      for (const messages of assistants.values()) {
+        const ids = collectIntermediateAssistantTextPartIDs(
+          messages.map((message) => ({
+            messageID: message.id,
+            parts: input.parts(message.id),
+          })),
+        )
+        ids.forEach((id) => result.add(id))
+      }
+    })
+    if (previous && previous.size === result.size && [...previous].every((id) => result.has(id))) return previous
+    return result
+  })
 
   return {
     activeMessageID,
     assistantMessagesByParent,
+    intermediateThoughtPartIDs,
     lastAssistantGroupKey,
     messageByID,
     messageRowIndex,

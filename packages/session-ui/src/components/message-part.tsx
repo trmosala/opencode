@@ -65,6 +65,8 @@ import { partDefaultOpen } from "./part-default-open"
 import { animate } from "motion"
 import { attached, inline, kind, typeLabel } from "./message-file"
 import { readPartText } from "./message-part-text"
+import { collectIntermediateAssistantTextPartIDs, thoughtPreviewText } from "./thought-process"
+export { collectIntermediateAssistantTextPartIDs, thoughtPreviewText } from "./thought-process"
 import { SessionProgressIndicatorV2 } from "../v2/components/session-progress-indicator-v2"
 
 async function writeClipboard(text: string): Promise<boolean> {
@@ -203,6 +205,7 @@ export interface MessagePartProps {
   showAssistantCopyPartID?: string | null
   turnDurationMs?: number
   useV2Actions?: boolean
+  collapsedThought?: boolean
 }
 
 function MessageActionButton(
@@ -759,6 +762,14 @@ export function AssistantParts(props: {
   )
 
   const last = createMemo(() => grouped().at(-1)?.key)
+  const intermediateTextPartIDs = createMemo(() =>
+    collectIntermediateAssistantTextPartIDs(
+      props.messages.map((message) => ({
+        messageID: message.id,
+        parts: list(data.store.part?.[message.id], emptyParts),
+      })),
+    ),
+  )
 
   return (
     <Index each={grouped()}>
@@ -811,6 +822,7 @@ export function AssistantParts(props: {
                         showAssistantCopyPartID={props.showAssistantCopyPartID}
                         turnDurationMs={props.turnDurationMs}
                         useV2Actions={props.useV2Actions}
+                        collapsedThought={item()!.type === "text" && intermediateTextPartIDs().has(item()!.id)}
                         defaultOpen={partDefaultOpen(item()!, props.shellToolDefaultOpen, props.editToolDefaultOpen)}
                       />
                     </Show>
@@ -1728,31 +1740,104 @@ PART_MAPPING["text"] = function TextPartDisplay(props) {
     }
   }
 
+  createEffect(() => {
+    void props.collapsedThought
+    props.onContentRendered?.()
+  })
+
   return (
     <Show when={text()}>
-      <div data-component="text-part" data-timeline-part-id={part().id}>
-        <div data-slot="text-part-body">
-          <PacedMarkdown text={text()} cacheKey={part().id} streaming={streaming()} />
-        </div>
-        <Show when={showCopy()}>
-          <div data-slot="text-part-copy-wrapper" data-interrupted={interrupted() ? "" : undefined}>
-            <MessageActionButton
-              icon={copied() ? "check" : "copy"}
-              label={copied() ? i18n.t("ui.message.copied") : i18n.t("ui.message.copyResponse")}
-              useV2={props.useV2Actions}
-              onMouseDown={(event) => event.preventDefault()}
-              onClick={handleCopy}
-              aria-label={copied() ? i18n.t("ui.message.copied") : i18n.t("ui.message.copyResponse")}
-            />
-            <Show when={meta()}>
-              <span data-slot="text-part-meta" class="text-12-regular text-text-weak cursor-default">
-                {meta()}
-              </span>
+      <Show
+        when={props.collapsedThought}
+        fallback={
+          <div data-component="text-part" data-timeline-part-id={part().id}>
+            <div data-slot="text-part-body">
+              <PacedMarkdown text={text()} cacheKey={part().id} streaming={streaming()} />
+            </div>
+            <Show when={showCopy()}>
+              <div data-slot="text-part-copy-wrapper" data-interrupted={interrupted() ? "" : undefined}>
+                <MessageActionButton
+                  icon={copied() ? "check" : "copy"}
+                  label={copied() ? i18n.t("ui.message.copied") : i18n.t("ui.message.copyResponse")}
+                  useV2={props.useV2Actions}
+                  onMouseDown={(event) => event.preventDefault()}
+                  onClick={handleCopy}
+                  aria-label={copied() ? i18n.t("ui.message.copied") : i18n.t("ui.message.copyResponse")}
+                />
+                <Show when={meta()}>
+                  <span data-slot="text-part-meta" class="text-12-regular text-text-weak cursor-default">
+                    {meta()}
+                  </span>
+                </Show>
+              </div>
             </Show>
           </div>
-        </Show>
-      </div>
+        }
+      >
+        <ThoughtAccordion
+          partID={part().id}
+          text={text()}
+          streaming={streaming()}
+          open={props.toolOpen}
+          onOpenChange={props.onToolOpenChange}
+          onContentRendered={props.onContentRendered}
+        />
+      </Show>
     </Show>
+  )
+}
+
+function ThoughtAccordion(props: {
+  partID: string
+  text: string
+  streaming: boolean
+  open?: boolean
+  onOpenChange?: (open: boolean) => void
+  onContentRendered?: () => void
+}) {
+  const i18n = useI18n()
+  const [localOpen, setLocalOpen] = createSignal(false)
+  const open = () => props.open ?? localOpen()
+  const preview = createMemo(() => thoughtPreviewText(props.text))
+
+  const handleOpenChange = (value: boolean) => {
+    if (props.open === undefined) setLocalOpen(value)
+    props.onOpenChange?.(value)
+    props.onContentRendered?.()
+    requestAnimationFrame(() => props.onContentRendered?.())
+  }
+
+  return (
+    <div data-component="reasoning-part" data-timeline-part-id={props.partID}>
+      <Collapsible open={open()} onOpenChange={handleOpenChange} variant="ghost" class="tool-collapsible">
+        <Collapsible.Trigger>
+          <div data-component="reasoning-accordion-trigger">
+            <span data-slot="reasoning-accordion-title">
+              <Icon name="brain" size="small" />
+              <span data-slot="reasoning-accordion-label">
+                <Show
+                  when={props.streaming}
+                  fallback={i18n.t("ui.sessionTurn.status.thinking")}
+                >
+                  <TextShimmer text={i18n.t("ui.sessionTurn.status.thinking")} active />
+                </Show>
+              </span>
+              <Show when={preview() && !open()}>
+                <span data-slot="reasoning-accordion-preview">{preview()}</span>
+              </Show>
+            </span>
+            <Collapsible.Arrow />
+          </div>
+        </Collapsible.Trigger>
+        <Collapsible.Content>
+          <Show when={open()}>
+            <div data-slot="reasoning-accordion-content">
+              <PacedMarkdown text={props.text} cacheKey={props.partID} streaming={props.streaming} />
+            </div>
+          </Show>
+        </Collapsible.Content>
+      </Collapsible>
+    </div>
   )
 }
 
@@ -1766,9 +1851,14 @@ PART_MAPPING["reasoning"] = function ReasoningPartDisplay(props) {
 
   return (
     <Show when={text()}>
-      <div data-component="reasoning-part" data-timeline-part-id={part().id}>
-        <PacedMarkdown text={text()} cacheKey={part().id} streaming={streaming()} />
-      </div>
+      <ThoughtAccordion
+        partID={part().id}
+        text={text()}
+        streaming={streaming()}
+        open={props.toolOpen}
+        onOpenChange={props.onToolOpenChange}
+        onContentRendered={props.onContentRendered}
+      />
     </Show>
   )
 }

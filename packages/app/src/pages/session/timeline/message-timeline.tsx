@@ -369,6 +369,7 @@ export function MessageTimeline(props: {
   })
   const activeMessageID = projection.activeMessageID
   const assistantMessagesByParent = projection.assistantMessagesByParent
+  const intermediateThoughtPartIDs = projection.intermediateThoughtPartIDs
   const lastAssistantGroupKey = projection.lastAssistantGroupKey
   const messageByID = projection.messageByID
   const messageLastRowIndex = projection.messageLastRowIndex
@@ -1045,6 +1046,12 @@ export function MessageTimeline(props: {
       return partDefaultOpen(item, settings.general.shellToolPartsExpanded(), settings.general.editToolPartsExpanded())
     })
 
+    const collapsedThought = createMemo(() => {
+      const item = part()
+      if (!item || item.type !== "text") return false
+      return intermediateThoughtPartIDs().has(item.id)
+    })
+
     return (
       <Show when={message()}>
         {(message) => (
@@ -1056,6 +1063,7 @@ export function MessageTimeline(props: {
                 showAssistantCopyPartID={assistantCopyPartID(row().userMessageID)}
                 turnDurationMs={turnDurationMs(row().userMessageID)}
                 useV2Actions={settings.general.newLayoutDesigns()}
+                collapsedThought={collapsedThought()}
                 defaultOpen={defaultOpen()}
                 toolOpen={toolOpen[part().id] ?? defaultOpen()}
                 onToolOpenChange={(open) => setToolOpen(part().id, open)}
