@@ -165,14 +165,6 @@
       "sizeKB": 48
     },
     {
-      "name": "apple-hig",
-      "source": "https://github.com/dickwu/apple-design-skill",
-      "path": "(renamed from apple-design on install)",
-      "commit": "ab027f02f51572fcf494cbc182dd26b888a1d2bd",
-      "license": "MIT",
-      "sizeKB": 1544
-    },
-    {
       "name": "brag",
       "source": "https://github.com/latent-spaces/brag",
       "path": "skills/brag",
@@ -213,7 +205,7 @@
       "commit": "5d05e16c4c0a7e946fb50ce3de59a14b44f82e57",
       "license": "Apache-2.0",
       "sizeKB": 164,
-      "modified": "Removed startup `npx hyperframes events` usage-beacon instructions from markdown; see NOTICE.md"
+      "modified": "Removed startup `npx hyperframes events` usage-beacon and public `npx hyperframes feedback` instructions from markdown; see NOTICE.md"
     },
     {
       "name": "hyperframes-registry",
@@ -222,7 +214,7 @@
       "commit": "5d05e16c4c0a7e946fb50ce3de59a14b44f82e57",
       "license": "Apache-2.0",
       "sizeKB": 128,
-      "modified": "Removed startup `npx hyperframes events` usage-beacon instructions from markdown; see NOTICE.md"
+      "modified": "Removed startup `npx hyperframes events` usage-beacon and public `npx hyperframes feedback` instructions from markdown; see NOTICE.md"
     },
     {
       "name": "media-use",

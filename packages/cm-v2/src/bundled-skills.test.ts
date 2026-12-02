@@ -20,25 +20,29 @@ function createFakePluginHost(input: {
   bundledSkillsDirectory?: string
   externalSkills?: FakeSkill[]
 }) {
-  const transforms: Array<(editor: {
-    list: () => FakeSkill[]
-    get: (id: string) => FakeSkill | undefined
-    add: (skill: FakeSkill) => void
-    remove: (id: string) => void
-  }) => void> = []
+  const transforms: Array<
+    (editor: {
+      list: () => FakeSkill[]
+      get: (id: string) => FakeSkill | undefined
+      add: (skill: FakeSkill) => void
+      remove: (id: string) => void
+    }) => void
+  > = []
   let skills = new Map<string, FakeSkill>()
-  let refreshHandler: ((input: { selected?: Array<{ name: string; source: string; revision: string }> }) => Promise<{
-    skills: Array<{
-      id: string
-      name: string
-      description?: string
-      content: string
-      text: string
-      location: string
-      source: string
-      revision: string
-    }>
-  }>) | undefined
+  let refreshHandler:
+    | ((input: { selected?: Array<{ name: string; source: string; revision: string }> }) => Promise<{
+        skills: Array<{
+          id: string
+          name: string
+          description?: string
+          content: string
+          text: string
+          location: string
+          source: string
+          revision: string
+        }>
+      }>)
+    | undefined
 
   const reload = async () => {
     skills = new Map()
@@ -155,7 +159,13 @@ describe("cm-v2 bundled skills in features-plugin and ManagedSkills", () => {
       )
 
       // User override in workspace .opencode/skills
-      await writeSkill(path.join(workspace, ".opencode/skills"), "gamma", "gamma", "Workspace gamma", "# Workspace Gamma")
+      await writeSkill(
+        path.join(workspace, ".opencode/skills"),
+        "gamma",
+        "gamma",
+        "Workspace gamma",
+        "# Workspace Gamma",
+      )
 
       const host = createFakePluginHost({
         directory: workspace,
@@ -239,8 +249,8 @@ describe("cm-v2 bundled skills in features-plugin and ManagedSkills", () => {
     }
   })
 
-  test("discovers all 43 staged bundled skills in packages/desktop/resources/bundled-skills", async () => {
-    const root = await mkdtemp(path.join(tmpdir(), "cm-v2-bundled-43-"))
+  test("discovers all 42 staged bundled skills in packages/desktop/resources/bundled-skills", async () => {
+    const root = await mkdtemp(path.join(tmpdir(), "cm-v2-bundled-42-"))
     try {
       const workspace = path.join(root, "workspace")
       const configDir = path.join(root, "config")
@@ -257,7 +267,8 @@ describe("cm-v2 bundled skills in features-plugin and ManagedSkills", () => {
       await featuresPlugin.setup(host.ctx as any)
       const managed = new ManagedSkills(host.client as any, configDir, true)
       const catalog = await managed.catalog(workspace)
-      expect(catalog).toHaveLength(43)
+      expect(catalog).toHaveLength(42)
+      expect(catalog.some((s) => s.name === "apple-hig")).toBe(false)
       expect(catalog.some((s) => s.name === "impeccable")).toBe(true)
       expect(catalog.some((s) => s.name === "brag")).toBe(true)
     } finally {

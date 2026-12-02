@@ -1535,20 +1535,15 @@ describe("OpenCode 2.2.5 compaction, title, summary, and reasoning handling", ()
     let bridgeCalled = false
     const response = fakeResponse()
     await withNoRunLogs(() =>
-      handleChatCompletions(
-        { headers: { ...IDENTITY, "x-session-affinity": "sess-title" } },
-        response,
-        titleReq,
-        {
-          bridge: {
-            hasSession: () => false,
-            run: async () => {
-              bridgeCalled = true
-              return bridgeRun("should not run")
-            },
+      handleChatCompletions({ headers: { ...IDENTITY, "x-session-affinity": "sess-title" } }, response, titleReq, {
+        bridge: {
+          hasSession: () => false,
+          run: async () => {
+            bridgeCalled = true
+            return bridgeRun("should not run")
           },
         },
-      ),
+      }),
     )
 
     expect(bridgeCalled).toBe(false)
@@ -1571,20 +1566,15 @@ describe("OpenCode 2.2.5 compaction, title, summary, and reasoning handling", ()
     const calls = []
     const response = fakeResponse()
     await withNoRunLogs(() =>
-      handleChatCompletions(
-        { headers: { ...IDENTITY, "x-session-affinity": "sess-summary" } },
-        response,
-        summaryReq,
-        {
-          bridge: {
-            hasSession: () => true,
-            run: async (prompt, options) => {
-              calls.push({ prompt: JSON.parse(prompt), options })
-              return bridgeRun("Updated compaction handling.")
-            },
+      handleChatCompletions({ headers: { ...IDENTITY, "x-session-affinity": "sess-summary" } }, response, summaryReq, {
+        bridge: {
+          hasSession: () => true,
+          run: async (prompt, options) => {
+            calls.push({ prompt: JSON.parse(prompt), options })
+            return bridgeRun("Updated compaction handling.")
           },
         },
-      ),
+      }),
     )
     expect(response.statusCode).toBe(200)
     expect(calls[0].options.sessionKey).toBe("")
@@ -1744,7 +1734,11 @@ describe("OpenCode 2.2.5 compaction, title, summary, and reasoning handling", ()
           bridge: {
             hasSession: () => false,
             run: async (_prompt, options) => {
-              options.onProgress?.({ seq: 1, finalText: "<think>plan</think>\n    indented answer ending", finalThinking: "" })
+              options.onProgress?.({
+                seq: 1,
+                finalText: "<think>plan</think>\n    indented answer ending",
+                finalThinking: "",
+              })
               options.onProgress?.({ seq: 2, finalText: text, finalThinking: "" })
               return bridgeRun(text)
             },
@@ -1828,6 +1822,139 @@ describe("OpenCode 2.2.5 compaction, title, summary, and reasoning handling", ()
     expect(message.tool_calls ?? []).toEqual([])
     expect(message.content).toBe("Done.")
     expect(message.reasoning_content).toContain("but no tool is needed.")
+  })
+
+  test("detects OpenCode 2.2.5 repeat compaction (checkpoint update) when tools are forwarded", () => {
+    const repeat = [
+      "Update the existing checkpoint in the conversation above into one consolidated summary.",
+      "Newer history always takes precedence over the existing checkpoint.",
+      "<template>\n## Objective\n- ...\n</template>",
+      "- Do not mention the summary process or that context was compacted.",
+      "Do not continue the task or call tools.",
+    ].join("\n\n")
+    expect(isCompactionRequest(toolBody(user("Fix auth"), assistant("Checked."), user(repeat)))).toBe(true)
+    expect(isCompactionRequest(toolBody(user(`Explain this prompt:\n\n${repeat}`)))).toBe(false)
+  })
+
+  test("keeps literal think tags inside tool-call arguments", async () => {
+    const tag = (name, attrs = "") => "<" + name + attrs + ">"
+    const close = (name) => "</" + name + ">"
+    const command = "printf '%s' '<think>keep me</think>'"
+    const finalText = [
+      "Writing the file.",
+      tag("function_calls"),
+      tag("invoke", ' id="c1" name="bash"'),
+      tag("parameter", ' name="command"') + command + close("parameter"),
+      close("invoke"),
+      close("function_calls"),
+    ].join("\n")
+    const response = fakeResponse()
+    await withNoRunLogs(() =>
+      handleChatCompletions({ headers: {} }, response, toolBody(user("Write the file.")), {
+        bridge: { hasSession: () => false, run: async () => bridgeRun(finalText) },
+      }),
+    )
+
+    const message = JSON.parse(response.body).choices[0].message
+    expect(message.tool_calls).toHaveLength(1)
+    expect(JSON.parse(message.tool_calls[0].function.arguments).command).toBe(command)
+  })
+
+  test("holds back a partial think tag that follows other text in a live frame", async () => {
+    const final = "Checking the configuration now. <think>plan</think>\nDone."
+    const response = fakeResponse()
+    await withNoRunLogs(() =>
+      handleChatCompletions(
+        { headers: {} },
+        response,
+        { ...body(user("explain")), stream: true },
+        {
+          bridge: {
+            hasSession: () => false,
+            run: async (_prompt, options) => {
+              options.onProgress?.({ seq: 1, finalText: "Checking the configuration now. <thi", finalThinking: "" })
+              options.onProgress?.({ seq: 2, finalText: final, finalThinking: "" })
+              return bridgeRun(final)
+            },
+          },
+        },
+      ),
+    )
+
+    const deltas = response.body
+      .split("\n\n")
+      .filter((chunk) => chunk.startsWith("data: ") && !chunk.includes("[DONE]"))
+      .map((chunk) => JSON.parse(chunk.slice(6)).choices?.[0]?.delta || {})
+    expect(deltas.map((d) => d.content || "").join("")).toBe("Checking the configuration now. Done.")
+    expect(deltas.map((d) => d.reasoning_content || "").join("")).toBe("plan")
+  })
+
+  test("incomplete-task recovery returns the recovery attempt's own reasoning", async () => {
+    let calls = 0
+    const response = fakeResponse()
+    await withNoRunLogs(() =>
+      handleChatCompletions(
+        { headers: {} },
+        response,
+        { ...toolBody(user("Inspect the workspace.")), stream: true },
+        {
+          bridge: {
+            hasSession: () => false,
+            run: async (_prompt, options) => {
+              calls++
+              if (calls === 1) {
+                options.onProgress?.({ seq: 1, finalText: "", finalThinking: "First plan." })
+                return bridgeRun("I’ll inspect the repository now.", { finalThinking: "First plan." })
+              }
+              return bridgeRun("Done.\nCM_TASK_COMPLETE_V1", { finalThinking: "Second plan." })
+            },
+          },
+        },
+      ),
+    )
+
+    expect(calls).toBe(2)
+    const deltas = response.body
+      .split("\n\n")
+      .filter((chunk) => chunk.startsWith("data: ") && !chunk.includes("[DONE]"))
+      .map((chunk) => JSON.parse(chunk.slice(6)).choices?.[0]?.delta || {})
+    const reasoning = deltas.map((d) => d.reasoning_content || "").join("")
+    expect(reasoning.endsWith("Second plan.")).toBe(true)
+    expect(deltas.map((d) => d.content || "").join("")).toBe("Done.")
+  })
+
+  test("keeps think tags inside tilde fences and inline code as answer text", () => {
+    const content = "Use `<think>x</think>` inline.\n~~~xml\n<think>sample</think>\n~~~\nDone."
+    expect(extractReasoningFromMessage({ content })).toEqual({ content })
+  })
+
+  test("never parses a tool call from inside an unclosed thought", async () => {
+    const tag = (name, attrs = "") => "<" + name + attrs + ">"
+    const close = (name) => "</" + name + ">"
+    const quoted = [
+      tag("function_calls"),
+      tag("invoke", ' id="c1" name="bash"'),
+      tag("parameter", ' name="command"') + "ls" + close("parameter"),
+      close("invoke"),
+      close("function_calls"),
+    ].join("\n")
+    let calls = 0
+    const response = fakeResponse()
+    await withNoRunLogs(() =>
+      handleChatCompletions({ headers: {} }, response, toolBody(user("Prepare the patch.")), {
+        bridge: {
+          hasSession: () => false,
+          run: async () => {
+            calls++
+            return bridgeRun(calls === 1 ? `${tag("think")}I could run\n${quoted}` : "Done.\nCM_TASK_COMPLETE_V1")
+          },
+        },
+      }),
+    )
+
+    const message = JSON.parse(response.body).choices[0].message
+    expect(message.tool_calls ?? []).toEqual([])
+    expect(message.content).toBe("Done.")
   })
 })
 

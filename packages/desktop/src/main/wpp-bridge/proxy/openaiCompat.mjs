@@ -365,6 +365,8 @@ export async function handleChatCompletions(request, response, body, { bridge = 
       // Preserve any already-emitted safe sentence, but never feed the compact recovery response
       // through a StreamGate whose cumulative cursor belongs to the discarded WPP answer.
       streamProgressEnabled = false
+      // The recovery answer has its own reasoning; finalize appends it after what already streamed.
+      retryReasoningPending = streamedReasoning.length > 0
       prompt = freshRetryPrompt(true)
       context = buildContextMetrics(body, { prompt, serializableMessages, images })
       const recovered = await runBridgeTurn(prompt, false)
@@ -376,6 +378,7 @@ export async function handleChatCompletions(request, response, body, { bridge = 
       if (completionRecoveryCount > 0) throw taskIncompleteError()
       completionRecoveryCount = 1
       streamProgressEnabled = false
+      retryReasoningPending = streamedReasoning.length > 0
       // The continuation retains this response, but the session mirror is still uncommitted.
       if (continuity) retainedContext = resolveRunUsage(run).context
       prompt = continuity ? serializeIncompleteTaskContinuationRequest(body, { purpose }) : freshRetryPrompt()
@@ -733,7 +736,11 @@ export function shouldRecoverMissingRequiredToolCall(body, run, { isCompaction =
 
   const finalText = run?.response?.finalText || run?.finalText || ""
   const toolCallParts = run?.response?.toolCallParts || run?.toolCallParts || {}
-  const normalized = chooseAssistantResponse(splitThinking(finalText).content, toolCallParts, alternateAssistantTexts(run))
+  const normalized = chooseAssistantResponse(
+    splitThinking(finalText).content,
+    toolCallParts,
+    alternateAssistantTexts(run),
+  )
   if (normalized?.tool_calls?.length) return false
   if (!activeTurnHasToolProgress(body)) return true
   if (!commentaryPhaseEnabled(body)) return false
@@ -752,7 +759,11 @@ export function shouldRecoverIncompleteTask(body, run, { isCompaction = false } 
   if (isCompaction || !Array.isArray(body?.tools) || body.tools.length === 0) return false
   const finalText = run?.response?.finalText || run?.finalText || ""
   const toolCallParts = run?.response?.toolCallParts || run?.toolCallParts || {}
-  const normalized = chooseAssistantResponse(splitThinking(finalText).content, toolCallParts, alternateAssistantTexts(run))
+  const normalized = chooseAssistantResponse(
+    splitThinking(finalText).content,
+    toolCallParts,
+    alternateAssistantTexts(run),
+  )
   if (normalized?.tool_calls?.length) return false
   const content = normalized?.content || ""
   return (
@@ -1067,11 +1078,12 @@ export function isCompactionRequest(body) {
   return COMPACTION_PROMPT_PREFIXES.some((prefix) => text.startsWith(prefix))
 }
 
-// Opening lines of generated compaction prompts: core's buildPrompt, OpenCode 2.2.5's summary
-// request, and its template-nudge retry.
+// Opening lines of generated compaction prompts: core's buildPrompt, OpenCode 2.2.5's first and
+// repeat (checkpoint update) summary requests, and its template-nudge retry.
 const COMPACTION_PROMPT_PREFIXES = [
   "Here is the conversation so far:",
   "You MUST summarize the conversation",
+  "Update the existing checkpoint in the conversation above",
   COMPACTION_NUDGE_ANCHORS[0],
 ]
 
@@ -1087,44 +1099,75 @@ export function isSummaryRequest(body) {
   )
 }
 
-const THINKING_BLOCK_RE = /<(think|thinking)>([\s\S]*?)<\/\1>/gi
-
+// Live frames wait while a thought is unclosed, may still open (a trailing "<thi"), or may still turn
+// out to be code (it follows a backtick that a later frame can close into a code span).
 function hasOpenThinkingTag(text) {
-  const value = String(text || "")
-  if (splitThinking(value).open) return true
-  // Hold back a partial opening tag at the very start of the stream (e.g. "<thi").
-  const trimmed = value.trimStart()
-  return trimmed.startsWith("<") && trimmed.length < 10 && /^<(?:t(?:h(?:i(?:n(?:k(?:i(?:n(?:g)?)?)?)?)?)?)?)?$/i.test(trimmed)
+  const split = splitThinking(text)
+  return split.open || split.partial || split.ambiguous
 }
 
-// Separate inline <think>/<thinking> blocks from the answer. A block inside a ``` code fence is part
-// of a code sample and stays in the answer, and a fence inside a thought does not open a code block.
-// Only the line breaks right after a removed block are dropped: live frames and the final response
-// must produce byte-identical answer text because the stream cursor counts both.
-// An unclosed block is reported as `open` and left in place.
+// Separate inline <think>/<thinking> blocks from the answer. Text in a ``` or ~~~ fence or an inline
+// code span stays in the answer, and so does everything from the first tool-call marker on, so a tool
+// argument containing literal tags reaches the tool intact. Fences, code spans and markers inside a
+// thought do not count. Only the line breaks right after a removed block are dropped: live frames and
+// the final response must produce byte-identical answer text because the stream cursor counts both.
+// An unclosed block is reported as `open` and its text is a thought, never answer or tool-call text.
 function splitThinking(text) {
   const value = String(text || "")
   const thoughts = []
-  const scan = /```|<(think|thinking)>/gi
+  const scan =
+    /^[ \t]{0,3}(`{3,}|~{3,})|(`+)|<(think|thinking)>|<function_calls\b|<invoke\b|\{\s*"type"\s*:\s*"tool_call"/gim
+  const blankLine = /\n[ \t]*\r?\n/
   let content = ""
   let cursor = 0
+  let looseTick = -1
+  let ambiguous = false
   let match
   while ((match = scan.exec(value)) !== null) {
-    if (!match[1]) {
-      const close = value.indexOf("```", scan.lastIndex)
-      scan.lastIndex = close < 0 ? value.length : close + 3
+    if (match[1]) {
+      const fence = new RegExp(`^[ \\t]{0,3}${match[1][0]}{${match[1].length},}[ \\t]*\\r?$`, "gm")
+      fence.lastIndex = scan.lastIndex
+      const close = fence.exec(value)
+      // An unclosed fence runs to the end of the text.
+      if (!close) return { content: content + value.slice(cursor), thoughts, open: false, partial: false, ambiguous }
+      scan.lastIndex = close.index + close[0].length
       continue
     }
-    const end = new RegExp(`</${match[1]}>[ \\t]*(?:\\r?\\n)*`, "gi")
-    end.lastIndex = scan.lastIndex
-    const close = end.exec(value)
-    if (!close) return { content: content + value.slice(cursor), thoughts, open: true }
-    thoughts.push(value.slice(scan.lastIndex, close.index))
-    content += value.slice(cursor, match.index)
-    cursor = end.lastIndex
-    scan.lastIndex = cursor
+    if (match[2]) {
+      const close = new RegExp("(?<!`)" + match[2] + "(?!`)", "g")
+      close.lastIndex = scan.lastIndex
+      const end = close.exec(value)
+      // A code span cannot cross a blank line; an unmatched backtick run is literal text.
+      if (end && !blankLine.test(value.slice(scan.lastIndex, end.index))) scan.lastIndex = end.index + match[2].length
+      else looseTick = match.index
+      continue
+    }
+    if (match[3]) {
+      if (looseTick >= 0 && !blankLine.test(value.slice(looseTick, match.index))) ambiguous = true
+      const end = new RegExp(`</${match[3]}>[ \\t]*(?:\\r?\\n)*`, "gi")
+      end.lastIndex = scan.lastIndex
+      const close = end.exec(value)
+      content += value.slice(cursor, match.index)
+      if (!close) {
+        thoughts.push(value.slice(scan.lastIndex))
+        return { content, thoughts, open: true, partial: false, ambiguous }
+      }
+      thoughts.push(value.slice(scan.lastIndex, close.index))
+      cursor = end.lastIndex
+      scan.lastIndex = cursor
+      continue
+    }
+    // A tool-call marker: the rest is the call and its arguments.
+    return { content: content + value.slice(cursor), thoughts, open: false, partial: false, ambiguous }
   }
-  return { content: content + value.slice(cursor), thoughts, open: false }
+  const rest = value.slice(cursor)
+  return {
+    content: content + rest,
+    thoughts,
+    open: false,
+    partial: /<(?:t(?:h(?:i(?:n(?:k(?:i(?:n(?:g)?)?)?)?)?)?)?)?$/i.test(rest),
+    ambiguous,
+  }
 }
 
 export function extractReasoningFromMessage(message, wireThinking = "", inlineThoughts = []) {
@@ -1155,8 +1198,10 @@ export function extractReasoningFromMessage(message, wireThinking = "", inlineTh
 export function sanitizeCompactionSummary(finalText, toolCallParts = {}) {
   let text = typeof finalText === "string" ? finalText : ""
 
-  // Drop inline thinking/reasoning blocks if emitted in text.
-  text = text.replace(THINKING_BLOCK_RE, "")
+  // Drop inline thinking/reasoning blocks if emitted in text. An unclosed block is kept rather than
+  // discarding the rest of the summary.
+  const split = splitThinking(text)
+  if (!split.open) text = split.content
   // Drop fenced blocks that wrap tool-call XML (so no empty code fence remains).
   text = text.replace(/\x60{3}[a-zA-Z]*\s*<function_calls>[\s\S]*?<\/function_calls>\s*\x60{3}/gi, "")
   // Drop complete Anthropic-style tool-call XML blocks.

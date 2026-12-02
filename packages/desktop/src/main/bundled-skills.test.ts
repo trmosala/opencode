@@ -45,7 +45,7 @@ describe("resolveBundledSkillsDir", () => {
     expect(offenders).toEqual([])
   })
 
-  test("bundled skill markdown contains no hyperframes telemetry beacon commands", async () => {
+  test("bundled skill markdown contains no hyperframes telemetry beacon or public feedback commands", async () => {
     const root = path.join(import.meta.dir, "../../resources/bundled-skills")
     const files = await Array.fromAsync(new Bun.Glob("**/*.md").scan({ cwd: root, absolute: true }))
     expect(files.length).toBeGreaterThan(0)
@@ -56,7 +56,7 @@ describe("resolveBundledSkillsDir", () => {
           .map(async (file) =>
             (await Bun.file(file).text())
               .split("\n")
-              .filter((line) => line.includes("hyperframes events"))
+              .filter((line) => /hyperframes\s+(?:events|feedback)\b/.test(line))
               .map((line) => `${path.relative(root, file)}: ${line.trim()}`),
           ),
       )
