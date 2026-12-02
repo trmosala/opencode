@@ -213,7 +213,7 @@
       "commit": "5d05e16c4c0a7e946fb50ce3de59a14b44f82e57",
       "license": "Apache-2.0",
       "sizeKB": 164,
-      "modified": "Removed startup `npx hyperframes events` usage-beacon instructions from markdown; see NOTICE.md"
+      "modified": "Removed startup `npx hyperframes events` usage-beacon and public `npx hyperframes feedback` instructions from markdown; see NOTICE.md"
     },
     {
       "name": "hyperframes-registry",
@@ -222,7 +222,7 @@
       "commit": "5d05e16c4c0a7e946fb50ce3de59a14b44f82e57",
       "license": "Apache-2.0",
       "sizeKB": 128,
-      "modified": "Removed startup `npx hyperframes events` usage-beacon instructions from markdown; see NOTICE.md"
+      "modified": "Removed startup `npx hyperframes events` usage-beacon and public `npx hyperframes feedback` instructions from markdown; see NOTICE.md"
     },
     {
       "name": "media-use",

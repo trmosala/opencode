@@ -1,14 +1,34 @@
 export * as ConfigSkillPlugin from "./skill"
 
 import { existsSync, statSync } from "node:fs"
+import { readdir, readFile } from "node:fs/promises"
 import { define } from "../../plugin/internal"
 import path from "path"
-import { Effect } from "effect"
+import { Effect, Schema } from "effect"
 import { Config } from "../../config"
+import { ConfigMarkdown } from "../markdown"
 import { AbsolutePath } from "../../schema"
 import { SkillV2 } from "../../skill"
 import { Global } from "../../global"
 import { Location } from "../../location"
+
+const BundledFrontmatter = Schema.Struct({
+  name: Schema.String,
+  description: Schema.String.pipe(Schema.optional),
+  slash: Schema.Boolean.pipe(Schema.optional),
+})
+const decodeBundledFrontmatter = Schema.decodeUnknownOption(BundledFrontmatter)
+
+async function scanBundledSkillFiles(root: string): Promise<string[]> {
+  const results: string[] = []
+  const entries = await readdir(root, { withFileTypes: true }).catch(() => [])
+  for (const entry of entries) {
+    if (!entry.isDirectory() && !entry.isSymbolicLink()) continue
+    const candidate = path.join(root, entry.name, "SKILL.md")
+    if (existsSync(candidate)) results.push(candidate)
+  }
+  return results.toSorted()
+}
 
 function bundledSkillsDirectory() {
   const dir = process.env.CM_BUNDLED_SKILLS_DIR
@@ -33,8 +53,29 @@ export const Plugin = define({
       Effect.fn(function* (draft) {
         const bundled = bundledSkillsDirectory()
         if (bundled) {
-          // Register bundled skills first so every user/project/config skill source overrides them.
-          draft.source(SkillV2.DirectorySource.make({ type: "directory", path: AbsolutePath.make(bundled) }))
+          // Register only <skill>/SKILL.md entries from bundled skills (never top-level NOTICE.md)
+          // and register them first so every user/project/config skill source overrides them.
+          const files = yield* Effect.promise(() => scanBundledSkillFiles(bundled))
+          for (const filepath of files) {
+            const content = yield* Effect.promise(() => readFile(filepath, "utf8").catch(() => undefined))
+            if (!content) continue
+            const markdown = ConfigMarkdown.parseOption(content)
+            if (!markdown) continue
+            const frontmatter = decodeBundledFrontmatter(markdown.data).valueOrUndefined
+            if (!frontmatter) continue
+            draft.source(
+              SkillV2.EmbeddedSource.make({
+                type: "embedded",
+                skill: SkillV2.Info.make({
+                  name: frontmatter.name,
+                  description: frontmatter.description,
+                  slash: frontmatter.slash,
+                  location: AbsolutePath.make(filepath),
+                  content: markdown.content,
+                }),
+              }),
+            )
+          }
         }
         const entries = yield* config.entries()
         const directories = entries.flatMap((entry) => (entry.type === "directory" ? [entry.path] : []))

@@ -80,9 +80,18 @@ describe("ConfigSkillPlugin.Plugin", () => {
     }),
   )
 
-  it.effect("registers CM_BUNDLED_SKILLS_DIR first so user config and directories override it", () =>
+  it.effect("registers CM_BUNDLED_SKILLS_DIR SKILL.md entries first, skips top-level NOTICE.md, and lets user sources override", () =>
     Effect.gen(function* () {
       const bundled = yield* Effect.promise(() => fs.mkdtemp(path.join(os.tmpdir(), "cm-core-bundled-")))
+      const skillFile = path.join(bundled, "alpha", "SKILL.md")
+      yield* Effect.promise(async () => {
+        await fs.mkdir(path.dirname(skillFile), { recursive: true })
+        await fs.writeFile(
+          skillFile,
+          "---\nname: alpha\ndescription: Bundled alpha\n---\n# Alpha\n",
+        )
+        await fs.writeFile(path.join(bundled, "NOTICE.md"), "# Bundled skills: attribution\n")
+      })
       const previous = process.env.CM_BUNDLED_SKILLS_DIR
       process.env.CM_BUNDLED_SKILLS_DIR = bundled
       try {
@@ -122,7 +131,15 @@ describe("ConfigSkillPlugin.Plugin", () => {
         )
 
         expect(sources[0]).toEqual(
-          SkillV2.DirectorySource.make({ type: "directory", path: AbsolutePath.make(bundled) }),
+          SkillV2.EmbeddedSource.make({
+            type: "embedded",
+            skill: SkillV2.Info.make({
+              name: "alpha",
+              description: "Bundled alpha",
+              location: AbsolutePath.make(skillFile),
+              content: "# Alpha\n",
+            }),
+          }),
         )
         expect(sources.slice(1)).toEqual([
           SkillV2.DirectorySource.make({
