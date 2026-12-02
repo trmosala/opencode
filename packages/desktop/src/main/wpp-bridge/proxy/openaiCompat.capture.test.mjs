@@ -22,6 +22,7 @@ const {
 } = await import("./openaiCompat.mjs")
 const { commitThread, resetThread, threadContextUsage } = await import("./sessionThreads.mjs")
 const { estimateTokens } = await import("./tokenEstimate.mjs")
+const { runLogRecord } = await import("./logging.mjs")
 
 const IDENTITY = { "x-opencode-client": "cli", "x-opencode-runtime-id": "runtime-A" }
 const KEY = JSON.stringify(["cli", "runtime-A", "sess-A", "CM_Opus5.5-XHigh"])
@@ -1730,6 +1731,133 @@ describe("OpenCode 2.2.5 compaction, title, summary, and reasoning handling", ()
     const content = chunks.map((d) => d.content || "").join("")
     expect(reasoning).toBe("Evaluating request.\n\nCheck the config first.")
     expect(content).toBe("Here is the explanation.")
+  })
+
+  test("preserves leading indentation on streamed prose without corrupting trailing text", async () => {
+    const response = fakeResponse()
+    const indented = "    indented answer with spaces."
+    await withNoRunLogs(() =>
+      handleChatCompletions(
+        { headers: {} },
+        response,
+        { ...body(user("format")), stream: true },
+        {
+          bridge: {
+            hasSession: () => false,
+            run: async (_prompt, options) => {
+              options.onProgress?.({ seq: 1, finalText: "    indented answer " })
+              options.onProgress?.({ seq: 2, finalText: indented })
+              return bridgeRun(indented)
+            },
+          },
+        },
+      ),
+    )
+
+    const content = response.body
+      .split("\n\n")
+      .filter((chunk) => chunk.startsWith("data: ") && !chunk.includes("[DONE]"))
+      .map((chunk) => JSON.parse(chunk.slice(6)).choices?.[0]?.delta?.content || "")
+      .join("")
+    expect(content).toBe(indented)
+  })
+
+  test("preserves <think> tags inside fenced code blocks and inline code", () => {
+    const sample = [
+      "Use `<think>inline</think>` or a fence:",
+      "```xml",
+      "<think>example inside code block</think>",
+      "```",
+    ].join("\n")
+    const result = extractReasoningFromMessage({ role: "assistant", content: sample }, "")
+    expect(result.content).toBe(sample)
+    expect(result.reasoning_content).toBeUndefined()
+  })
+
+  test("does not lose reasoning when finalThinking starts with a leading newline", async () => {
+    const response = fakeResponse()
+    await withNoRunLogs(() =>
+      handleChatCompletions(
+        { headers: {} },
+        response,
+        { ...body(user("explain")), stream: true },
+        {
+          bridge: {
+            hasSession: () => false,
+            run: async (_prompt, options) => {
+              options.onProgress?.({ seq: 1, finalText: "", finalThinking: "\nStep 1." })
+              return bridgeRun("Done.", { finalThinking: "\nStep 1. Step 2.\n" })
+            },
+          },
+        },
+      ),
+    )
+
+    const deltas = response.body
+      .split("\n\n")
+      .filter((chunk) => chunk.startsWith("data: ") && !chunk.includes("[DONE]"))
+      .map((chunk) => JSON.parse(chunk.slice(6)).choices?.[0]?.delta || {})
+    expect(deltas.map((d) => d.reasoning_content || "").join("")).toBe("Step 1. Step 2.")
+    expect(deltas.map((d) => d.content || "").join("")).toBe("Done.")
+  })
+
+  test("emits recovered turn reasoning after a tool/completion recovery replay", async () => {
+    const calls = []
+    const response = fakeResponse()
+    const bridge = {
+      hasSession: () => false,
+      run: async (_prompt, options) => {
+        calls.push(options)
+        if (calls.length === 1) {
+          options.onProgress?.({ seq: 1, finalText: "", finalThinking: "First attempt thought." })
+          return bridgeRun("I will inspect the file now.", { finalThinking: "First attempt thought." })
+        }
+        return bridgeRun("All done.\nCM_TASK_COMPLETE_V1", { finalThinking: "Second attempt thought." })
+      },
+    }
+
+    await withNoRunLogs(() =>
+      handleChatCompletions(
+        { headers: {} },
+        response,
+        { ...toolBody(user("fix it")), stream: true },
+        { bridge },
+      ),
+    )
+
+    expect(calls).toHaveLength(2)
+    const deltas = response.body
+      .split("\n\n")
+      .filter((chunk) => chunk.startsWith("data: ") && !chunk.includes("[DONE]"))
+      .map((chunk) => JSON.parse(chunk.slice(6)).choices?.[0]?.delta || {})
+    expect(deltas.map((d) => d.reasoning_content || "").join("")).toBe(
+      "First attempt thought.\n\nSecond attempt thought.",
+    )
+    expect(deltas.map((d) => d.content || "").join("")).toBe("All done.")
+  })
+
+  test("strips inline <think> blocks before tool parsing and completion recovery", () => {
+    const req = {
+      ...toolBody(user("review")),
+      model: "CM_GPT6.2_Sol",
+    }
+    const run = bridgeRun(
+      "<think>I will now inspect foo.ts and edit it.</think>\nReview complete with no blockers.\nCM_TASK_COMPLETE_V1",
+    )
+    expect(shouldRecoverIncompleteTask(req, run)).toBe(false)
+  })
+
+  test("redacts finalThinking and reasoning_content from run logs by default", () => {
+    const redacted = runLogRecord(
+      {
+        id: "run-1",
+        response: { content: "answer", reasoning_content: "secret reasoning" },
+        o1Code: { response: { finalText: "answer", finalThinking: "secret wire thinking" } },
+      },
+      false,
+    )
+    expect(redacted.response.reasoning_content).toStartWith("[omitted by default:")
+    expect(redacted.o1Code.response.finalThinking).toStartWith("[omitted by default:")
   })
 })
 

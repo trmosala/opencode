@@ -282,22 +282,27 @@ export async function handleChatCompletions(request, response, body, { bridge = 
       onProgress:
         streamSession && streamProgressEnabled
           ? (frame) => {
-              if (typeof frame.finalThinking === "string" && frame.finalThinking) {
-                const samePrefix = frame.finalThinking.startsWith(streamedReasoning)
-                const growingPrefix = streamedReasoning.startsWith(frame.finalThinking)
-                if (samePrefix && frame.finalThinking.length > streamedReasoning.length) {
-                  const reasoningDelta = frame.finalThinking.slice(streamedReasoning.length)
-                  // Reasoning-only frames never mark the attempt as streamed: no answer prose has reached
-                  // the client yet, so a capture failure before the answer keeps its one fresh replay.
-                  streamedReasoning = frame.finalThinking
-                  retryReasoningPending = false
-                  writeReasoningDelta(response, streamBase, reasoningDelta)
-                } else if (retryReasoningPending && !samePrefix && !growingPrefix) {
-                  // Fresh replay opened a new WPP thread whose thoughts diverged from the discarded
-                  // attempt; separate cleanly instead of silently dropping attempt 2's reasoning.
-                  streamedReasoning = frame.finalThinking
-                  retryReasoningPending = false
-                  writeReasoningDelta(response, streamBase, `\n\n${frame.finalThinking}`)
+              if (typeof frame.finalThinking === "string") {
+                // Normalize leading whitespace identically to extractReasoningFromMessage so a
+                // leading newline in finalThinking never breaks prefix matching at finalize.
+                const liveThinking = frame.finalThinking.trimStart()
+                if (liveThinking) {
+                  const samePrefix = liveThinking.startsWith(streamedReasoning)
+                  const growingPrefix = streamedReasoning.startsWith(liveThinking)
+                  if (samePrefix && liveThinking.length > streamedReasoning.length) {
+                    const reasoningDelta = liveThinking.slice(streamedReasoning.length)
+                    // Reasoning-only frames never mark the attempt as streamed: no answer prose has reached
+                    // the client yet, so a capture failure before the answer keeps its one fresh replay.
+                    streamedReasoning = liveThinking
+                    retryReasoningPending = false
+                    writeReasoningDelta(response, streamBase, reasoningDelta)
+                  } else if (retryReasoningPending && !samePrefix && !growingPrefix) {
+                    // Fresh replay opened a new WPP thread whose thoughts diverged from the discarded
+                    // attempt; separate cleanly instead of silently dropping attempt 2's reasoning.
+                    streamedReasoning = liveThinking
+                    retryReasoningPending = false
+                    writeReasoningDelta(response, streamBase, `\n\n${liveThinking}`)
+                  }
                 }
               }
               if (typeof frame.finalText === "string" && frame.finalText && !hasOpenThinkingTag(frame.finalText)) {
@@ -365,6 +370,7 @@ export async function handleChatCompletions(request, response, body, { bridge = 
       // Preserve any already-emitted safe sentence, but never feed the compact recovery response
       // through a StreamGate whose cumulative cursor belongs to the discarded WPP answer.
       streamProgressEnabled = false
+      retryReasoningPending = streamedReasoning.length > 0
       prompt = freshRetryPrompt(true)
       context = buildContextMetrics(body, { prompt, serializableMessages, images })
       const recovered = await runBridgeTurn(prompt, false)
@@ -376,6 +382,7 @@ export async function handleChatCompletions(request, response, body, { bridge = 
       if (completionRecoveryCount > 0) throw taskIncompleteError()
       completionRecoveryCount = 1
       streamProgressEnabled = false
+      retryReasoningPending = streamedReasoning.length > 0
       // The continuation retains this response, but the session mirror is still uncommitted.
       if (continuity) retainedContext = resolveRunUsage(run).context
       prompt = continuity ? serializeIncompleteTaskContinuationRequest(body, { purpose }) : freshRetryPrompt()
@@ -513,6 +520,8 @@ export async function handleChatCompletions(request, response, body, { bridge = 
     const finalText = o1CodeRun.response.finalText
     const finalThinking = o1CodeRun.response.finalThinking || ""
     const toolCallParts = o1CodeRun.response.toolCallParts
+    const splitFinal = splitThinkingOutsideCode(finalText)
+    const strippedAlternates = (o1CodeRun.response.alternateAssistantTexts || []).map(stripClosedThinkingTags)
     // Compaction summaries must be returned as clean content (no tool_calls) so OpenCode
     // renders them as an invisible summary instead of a visible assistant/tool-calling turn.
     const rawNormalized = isCompaction
@@ -521,12 +530,10 @@ export async function handleChatCompletions(request, response, body, { bridge = 
           tool_calls: undefined,
           finish_reason: "stop",
         }
-      : stripTaskCompleteMarker(
-          chooseAssistantResponse(finalText, toolCallParts, o1CodeRun.response.alternateAssistantTexts),
-        )
+      : stripTaskCompleteMarker(chooseAssistantResponse(splitFinal.visible, toolCallParts, strippedAlternates))
     const normalized = isCompaction
       ? rawNormalized
-      : extractReasoningFromMessage(rawNormalized, finalThinking)
+      : extractReasoningFromMessage(rawNormalized, finalThinking, splitFinal.thoughts)
     if (!isCompaction) {
       normalizeToolCallArguments(normalized.tool_calls, body.tools)
     }
@@ -730,9 +737,13 @@ export function shouldRecoverMissingRequiredToolCall(body, run, { isCompaction =
   if (isCompaction || !Array.isArray(body?.tools) || body.tools.length === 0) return false
   if (!explicitlyRequiresToolUse(body)) return false
 
-  const finalText = run?.response?.finalText || run?.finalText || ""
+  const finalText = stripClosedThinkingTags(run?.response?.finalText || run?.finalText || "")
   const toolCallParts = run?.response?.toolCallParts || run?.toolCallParts || {}
-  const normalized = chooseAssistantResponse(finalText, toolCallParts, alternateAssistantTexts(run))
+  const normalized = chooseAssistantResponse(
+    finalText,
+    toolCallParts,
+    alternateAssistantTexts(run).map(stripClosedThinkingTags),
+  )
   if (normalized?.tool_calls?.length) return false
   if (!activeTurnHasToolProgress(body)) return true
   if (!commentaryPhaseEnabled(body)) return false
@@ -749,9 +760,13 @@ function requiredToolNotCalledError() {
 
 export function shouldRecoverIncompleteTask(body, run, { isCompaction = false } = {}) {
   if (isCompaction || !Array.isArray(body?.tools) || body.tools.length === 0) return false
-  const finalText = run?.response?.finalText || run?.finalText || ""
+  const finalText = stripClosedThinkingTags(run?.response?.finalText || run?.finalText || "")
   const toolCallParts = run?.response?.toolCallParts || run?.toolCallParts || {}
-  const normalized = chooseAssistantResponse(finalText, toolCallParts, alternateAssistantTexts(run))
+  const normalized = chooseAssistantResponse(
+    finalText,
+    toolCallParts,
+    alternateAssistantTexts(run).map(stripClosedThinkingTags),
+  )
   if (normalized?.tool_calls?.length) return false
   const content = normalized?.content || ""
   return (
@@ -1086,43 +1101,161 @@ export function isSummaryRequest(body) {
   )
 }
 
-const THINKING_BLOCK_RE = /<(think|thinking)>([\s\S]*?)<\/\1>/gi
+// Split <think>...</think> and <thinking>...</thinking> blocks outside fenced code blocks and
+// inline code spans. Preserves leading indentation of normal prose when no thinking block was
+// removed so live streaming cursors (StreamGate) never drift against finalText.
+function splitThinkingOutsideCode(input) {
+  const text = String(input || "")
+  const thoughts = []
+  let visible = ""
+  let i = 0
+  let atLineStart = true
+  let fenceChar = ""
+  let fenceLen = 0
+  let inlineTicks = 0
+  let openTag = ""
+  let thinkStart = -1
+  let strippedLeadingBlock = false
+
+  while (i < text.length) {
+    // Inside an open <think> / <thinking> block: look only for its closing tag.
+    if (openTag) {
+      const closeToken = `</${openTag}>`
+      const closeIndex = text.toLowerCase().indexOf(closeToken, i)
+      if (closeIndex === -1) {
+        return { visible, thoughts, hasOpenThinking: true }
+      }
+      const inner = text.slice(thinkStart, closeIndex).trim()
+      if (inner) thoughts.push(inner)
+      i = closeIndex + closeToken.length
+      if (!visible.trim()) {
+        // Only trim leading whitespace that immediately follows a removed leading thinking block.
+        strippedLeadingBlock = true
+        while (i < text.length && (text[i] === " " || text[i] === "\t" || text[i] === "\r" || text[i] === "\n")) {
+          i++
+        }
+        visible = ""
+        atLineStart = true
+      } else {
+        atLineStart = i > 0 && text[i - 1] === "\n"
+      }
+      openTag = ""
+      thinkStart = -1
+      continue
+    }
+
+    // Track fenced code blocks (``` or ~~~ at start of a line with up to 3 leading spaces).
+    if (atLineStart && inlineTicks === 0) {
+      const lineEnd = text.indexOf("\n", i)
+      const sliceEnd = lineEnd === -1 ? text.length : lineEnd + 1
+      const line = text.slice(i, sliceEnd)
+      if (!fenceChar) {
+        const openMatch = line.match(/^[ \t]{0,3}(`{3,}|~{3,})/)
+        if (openMatch) {
+          fenceChar = openMatch[1][0]
+          fenceLen = openMatch[1].length
+          visible += line
+          i = sliceEnd
+          atLineStart = true
+          continue
+        }
+      } else {
+        const closeRe = new RegExp(`^[ \\t]{0,3}${fenceChar}{${fenceLen},}[ \\t]*\\r?\\n?$`)
+        visible += line
+        i = sliceEnd
+        atLineStart = true
+        if (closeRe.test(line)) {
+          fenceChar = ""
+          fenceLen = 0
+        }
+        continue
+      }
+    }
+
+    if (fenceChar) {
+      const lineEnd = text.indexOf("\n", i)
+      const sliceEnd = lineEnd === -1 ? text.length : lineEnd + 1
+      visible += text.slice(i, sliceEnd)
+      i = sliceEnd
+      atLineStart = true
+      continue
+    }
+
+    // Track inline backtick code spans (`...`).
+    if (text[i] === "`") {
+      let run = 0
+      while (i + run < text.length && text[i + run] === "`") run++
+      if (inlineTicks === 0) {
+        inlineTicks = run
+      } else if (inlineTicks === run) {
+        inlineTicks = 0
+      }
+      visible += text.slice(i, i + run)
+      i += run
+      atLineStart = false
+      continue
+    }
+
+    // Outside code: check for <think> / <thinking> opening tags.
+    if (inlineTicks === 0 && text[i] === "<") {
+      const tagMatch = text.slice(i).match(/^<(thinking|think)\b[^>]*>/i)
+      if (tagMatch) {
+        openTag = tagMatch[1].toLowerCase()
+        i += tagMatch[0].length
+        thinkStart = i
+        continue
+      }
+      // Hold back a partial opening tag at the very start of the stream (e.g. "<thi").
+      if (!visible.trim() && text.length - i < 10) {
+        const tail = text.slice(i)
+        if (/^<(?:t(?:h(?:i(?:n(?:k(?:i(?:n(?:g)?)?)?)?)?)?)?)?$/i.test(tail)) {
+          return { visible, thoughts, hasOpenThinking: true }
+        }
+      }
+    }
+
+    const ch = text[i]
+    visible += ch
+    atLineStart = ch === "\n"
+    if (ch === "\n" && inlineTicks > 0 && text[i + 1] === "\n") {
+      // Unclosed backtick spans do not cross blank lines.
+      inlineTicks = 0
+    }
+    i++
+  }
+
+  return { visible: strippedLeadingBlock ? visible : visible, thoughts, hasOpenThinking: false }
+}
 
 function hasOpenThinkingTag(text) {
-  const value = String(text || "")
-  const openMatches = value.match(/<(?:think|thinking)\b[^>]*>/gi) || []
-  const closeMatches = value.match(/<\/(?:think|thinking)>/gi) || []
-  if (openMatches.length > closeMatches.length) return true
-  // Hold back a partial opening tag at the very start of the stream (e.g. "<thi").
-  const trimmed = value.trimStart()
-  return trimmed.startsWith("<") && trimmed.length < 10 && /^<(?:t(?:h(?:i(?:n(?:k(?:i(?:n(?:g)?)?)?)?)?)?)?)?$/i.test(trimmed)
+  return splitThinkingOutsideCode(text).hasOpenThinking
 }
 
 function stripClosedThinkingTags(text) {
-  return String(text || "").replace(THINKING_BLOCK_RE, "").trimStart()
+  return splitThinkingOutsideCode(text).visible
 }
 
-export function extractReasoningFromMessage(message, wireThinking = "") {
+export function extractReasoningFromMessage(message, wireThinking = "", preExtractedThoughts = []) {
   const blocks = []
   const wire = typeof wireThinking === "string" ? wireThinking.trim() : ""
   if (wire) blocks.push(wire)
 
-  let content = typeof message?.content === "string" ? message.content : message?.content ?? null
-  if (typeof content === "string" && /<(?:think|thinking)>/i.test(content)) {
-    const inlineThoughts = []
-    const cleaned = content
-      .replace(THINKING_BLOCK_RE, (_match, _tag, inner) => {
-        const trimmed = String(inner || "").trim()
-        if (trimmed) inlineThoughts.push(trimmed)
-        return ""
-      })
-      .trim()
-    for (const thought of inlineThoughts) {
-      if (!blocks.some((existing) => existing === thought || existing.includes(thought))) {
-        blocks.push(thought)
-      }
+  const addThought = (thought) => {
+    const trimmed = String(thought || "").trim()
+    if (trimmed && !blocks.some((existing) => existing === trimmed || existing.includes(trimmed))) {
+      blocks.push(trimmed)
     }
-    content = cleaned
+  }
+
+  for (const thought of preExtractedThoughts) addThought(thought)
+
+  let content = typeof message?.content === "string" ? message.content : message?.content ?? null
+  if (typeof content === "string" && /<(?:think|thinking)\b/i.test(content)) {
+    const split = splitThinkingOutsideCode(content)
+    if (split.thoughts.length > 0) {
+      for (const thought of split.thoughts) addThought(thought)
+      content = split.visible.trim()
+    }
   }
 
   const reasoning_content = blocks.join("\n\n").trim()
@@ -1142,7 +1275,7 @@ export function sanitizeCompactionSummary(finalText, toolCallParts = {}) {
   let text = typeof finalText === "string" ? finalText : ""
 
   // Drop inline thinking/reasoning blocks if emitted in text.
-  text = text.replace(THINKING_BLOCK_RE, "")
+  text = stripClosedThinkingTags(text)
   // Drop fenced blocks that wrap tool-call XML (so no empty code fence remains).
   text = text.replace(/\x60{3}[a-zA-Z]*\s*<function_calls>[\s\S]*?<\/function_calls>\s*\x60{3}/gi, "")
   // Drop complete Anthropic-style tool-call XML blocks.
