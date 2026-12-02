@@ -25,6 +25,8 @@ import {
   streamChunkBase,
   writeContentDelta,
   writeContentBody,
+  writeReasoningDelta,
+  writeReasoningBody,
   writeToolCallChunks,
   finishChatCompletion,
 } from "./streamAdapter.mjs"
@@ -39,12 +41,26 @@ import { DEFAULT_MODEL_ID, MODEL_IDS, resolveRequestModelProfile } from "./model
 const DEFAULT_MAX_PROMPT_CHARS = 850000
 const STREAM_KEEP_ALIVE_MS = 10000
 
-// Stable anchors from OpenCode's compaction prompt (packages/core/src/session/compaction.ts),
-// confirmed against a captured /compact run log. Both live in the LAST user message.
-const COMPACTION_PROMPT_ANCHORS = [
+// Stable anchors from OpenCode's compaction prompt (both V1 and @opencode/core@2.2.5):
+// - V1 uses "Output exactly the Markdown structure shown inside" + "Do not mention the summary process".
+// - 2.2.5 uses "You MUST use this format for your response" / "Do not include the <template> tags" +
+//   "Do not mention the summary process" (and forwards `tools` for prompt-cache reuse!).
+// - 2.2.5 also sends a template-nudge retry if the first compaction summary missed the headings.
+const COMPACTION_PROMPT_ANCHORS_V1 = [
   "Output exactly the Markdown structure shown inside",
   "Do not mention the summary process",
 ]
+const COMPACTION_PROMPT_ANCHORS_V2_CORE = "Do not mention the summary process"
+const COMPACTION_PROMPT_ANCHORS_V2_MARKERS = [
+  "You MUST use this format for your response",
+  "Do not include the <template> tags",
+  "Do not continue the task or call tools.",
+]
+const COMPACTION_NUDGE_ANCHORS = [
+  "The previous response did not fill in the required summary template",
+  "Return the summary as text using the exact section headings from the template",
+]
+const SUMMARY_SYSTEM_ANCHOR = "Summarize what was done in this conversation. Write like a pull request description."
 
 function maxPromptChars() {
   const configured = Number(process.env.O1_CODE_MAX_PROMPT_CHARS)
@@ -154,7 +170,8 @@ export async function handleChatCompletions(request, response, body, { bridge = 
   }
 
   const isCompaction = isCompactionRequest(body)
-  const hasTools = Array.isArray(body.tools) && body.tools.length > 0
+  const isSummary = !isCompaction && isSummaryRequest(body)
+  const hasTools = !isCompaction && !isSummary && Array.isArray(body.tools) && body.tools.length > 0
   const serializableMessages = serializableMessagesForRequest(body)
 
   // Route the model and effort to their validated WPP agent. An explicit o1_code_model still
@@ -163,8 +180,8 @@ export async function handleChatCompletions(request, response, body, { bridge = 
   const commentaryPhase = profile.commentaryPhase === true
   // Pin client+runtime+session+agent to one WPP worker so its thread holds context across turns.
   // A separate backend or a mid-session model switch starts its own WPP conversation.
-  // Compaction is a one-shot summarization: route it to an unpinned worker (sessionKey "") so it
-  // never New-Chats and wipes the live thread, and always serialize it fresh.
+  // Compaction and background summary turns are one-shot summarizations: route them to an unpinned
+  // worker (sessionKey "") so they never New-Chat and wipe the live thread, and serialize fresh.
   const sessionId = sessionIdFromHeaders(request.headers)
   const client = request.headers["x-opencode-client"]
   const runtimeId = request.headers["x-opencode-runtime-id"]
@@ -172,7 +189,7 @@ export async function handleChatCompletions(request, response, body, { bridge = 
   // Older clients without an ownership identity replay fresh on an unpinned worker.
   const identified = typeof client === "string" && client.trim() && typeof runtimeId === "string" && runtimeId.trim()
   const sessionKey =
-    isCompaction || !sessionId || !identified
+    isCompaction || isSummary || !sessionId || !identified
       ? ""
       : JSON.stringify([client.trim(), runtimeId.trim(), sessionId, agentName])
   const releaseThreadTurn = await acquireThreadTurn(sessionKey)
@@ -188,7 +205,9 @@ export async function handleChatCompletions(request, response, body, { bridge = 
       : { mode: "fresh", sinceIndex: 0 }
     const continueThread = thread.mode === "continue"
     let retainedContext = continueThread ? threadContextUsage(sessionKey) : undefined
-    const purpose = isCompaction ? "compaction" : "chat"
+    // Background summaries travel as `compaction`: WPP_AGENT_SYSTEM_PROMPT.md defines only chat,
+    // compaction, and title, and compaction already means "return only the summary, no tools".
+    const purpose = isCompaction || isSummary ? "compaction" : "chat"
     let prompt = serializeChatCompletionRequest(body, { purpose, sinceIndex: thread.sinceIndex })
     // The full conversation is replayed, but images are only attached for the
     // latest user turn — earlier images remain text placeholders in the serialized history.
@@ -242,6 +261,8 @@ export async function handleChatCompletions(request, response, body, { bridge = 
     // preamble and tool call belong to the same assistant response. Preserve the established live
     // progress path for profiles that do not opt into commentary-phase recovery.
     let streamProgressEnabled = Boolean(streamSession) && (!hasTools || !commentaryPhase)
+    let streamedReasoning = ""
+    let retryReasoningPending = false
     let finalTurnContinued = continueThread
 
     const bridgeOptionsFor = (runContinueThread, attempt) => ({
@@ -255,16 +276,39 @@ export async function handleChatCompletions(request, response, body, { bridge = 
       continueThread: runContinueThread,
       images,
       signal,
-      // React to live progress frames by streaming prose deltas as they land. The bridge owns the
-      // subscription lifecycle (subscribe on enqueue, unsubscribe when the job settles), so a late
-      // frame can't interleave a stray delta after the turn is done.
+      // React to live progress frames by streaming reasoning and prose deltas as they land. The
+      // bridge owns the subscription lifecycle (subscribe on enqueue, unsubscribe when the job
+      // settles), so a late frame can't interleave a stray delta after the turn is done.
       onProgress:
         streamSession && streamProgressEnabled
           ? (frame) => {
-              const { delta } = streamSession.update(frame.finalText)
-              if (delta) {
-                attempt.streamed = true
-                writeContentDelta(response, streamBase, delta)
+              if (typeof frame.finalThinking === "string" && frame.finalThinking) {
+                const samePrefix = frame.finalThinking.startsWith(streamedReasoning)
+                const growingPrefix = streamedReasoning.startsWith(frame.finalThinking)
+                if (samePrefix && frame.finalThinking.length > streamedReasoning.length) {
+                  const reasoningDelta = frame.finalThinking.slice(streamedReasoning.length)
+                  // Reasoning-only frames never mark the attempt as streamed: no answer prose has reached
+                  // the client yet, so a capture failure before the answer keeps its one fresh replay.
+                  streamedReasoning = frame.finalThinking
+                  retryReasoningPending = false
+                  writeReasoningDelta(response, streamBase, reasoningDelta)
+                } else if (retryReasoningPending && !samePrefix && !growingPrefix) {
+                  // Fresh replay opened a new WPP thread whose thoughts diverged from the discarded
+                  // attempt; separate cleanly instead of silently dropping attempt 2's reasoning.
+                  streamedReasoning = frame.finalThinking
+                  retryReasoningPending = false
+                  writeReasoningDelta(response, streamBase, `\n\n${frame.finalThinking}`)
+                }
+              }
+              if (typeof frame.finalText === "string" && frame.finalText && !hasOpenThinkingTag(frame.finalText)) {
+                const cleanLiveText = stripClosedThinkingTags(frame.finalText)
+                if (cleanLiveText) {
+                  const { delta } = streamSession.update(cleanLiveText)
+                  if (delta) {
+                    attempt.streamed = true
+                    writeContentDelta(response, streamBase, delta)
+                  }
+                }
               }
             }
           : undefined,
@@ -354,8 +398,11 @@ export async function handleChatCompletions(request, response, body, { bridge = 
           retryCount = 1
           prompt = freshRetryPrompt(toolRecoveryCount > 0)
           context = buildContextMetrics(body, { prompt, serializableMessages, images })
-          streamSession = createStreamSession({ sentenceQuarantine: hasTools })
-          streamProgressEnabled = !hasTools || !commentaryPhase
+          streamSession = isCompaction ? null : createStreamSession({ sentenceQuarantine: hasTools })
+          streamProgressEnabled = Boolean(streamSession) && (!hasTools || !commentaryPhase)
+          // Keep streamedReasoning: reasoning already sent to the client cannot be recalled, so the
+          // replay emits only past a matching prefix or appends after a separator if thoughts diverge.
+          retryReasoningPending = streamedReasoning.length > 0
           try {
             o1CodeRun = await validateBridgeRun(await runBridgeTurn(prompt, false))
             failure = null
@@ -464,10 +511,11 @@ export async function handleChatCompletions(request, response, body, { bridge = 
       }
     }
     const finalText = o1CodeRun.response.finalText
+    const finalThinking = o1CodeRun.response.finalThinking || ""
     const toolCallParts = o1CodeRun.response.toolCallParts
     // Compaction summaries must be returned as clean content (no tool_calls) so OpenCode
     // renders them as an invisible summary instead of a visible assistant/tool-calling turn.
-    const normalized = isCompaction
+    const rawNormalized = isCompaction
       ? {
           content: sanitizeCompactionSummary(finalText, toolCallParts),
           tool_calls: undefined,
@@ -476,6 +524,9 @@ export async function handleChatCompletions(request, response, body, { bridge = 
       : stripTaskCompleteMarker(
           chooseAssistantResponse(finalText, toolCallParts, o1CodeRun.response.alternateAssistantTexts),
         )
+    const normalized = isCompaction
+      ? rawNormalized
+      : extractReasoningFromMessage(rawNormalized, finalThinking)
     if (!isCompaction) {
       normalizeToolCallArguments(normalized.tool_calls, body.tools)
     }
@@ -538,6 +589,8 @@ export async function handleChatCompletions(request, response, body, { bridge = 
       if (streamSession) {
         finalizeStreamedCompletion(response, streamBase, {
           streamSession,
+          streamedReasoning,
+          retryReasoningPending,
           normalized,
           finishReason,
           usage,
@@ -553,6 +606,7 @@ export async function handleChatCompletions(request, response, body, { bridge = 
         model,
         created,
         content: normalized.content || "",
+        reasoning_content: normalized.reasoning_content,
         tool_calls: normalized.tool_calls,
         finishReason,
         usage,
@@ -853,10 +907,30 @@ function createStreamSession({ sentenceQuarantine = false } = {}) {
 function finalizeStreamedCompletion(
   response,
   streamBase,
-  { streamSession, normalized, finishReason, usage, recoveryReplay = false, includeUsage },
+  {
+    streamSession,
+    streamedReasoning = "",
+    retryReasoningPending = false,
+    normalized,
+    finishReason,
+    usage,
+    recoveryReplay = false,
+    includeUsage,
+  },
 ) {
   const tool_calls = normalized.tool_calls
   const content = normalized.content || ""
+  const reasoning = typeof normalized.reasoning_content === "string" ? normalized.reasoning_content : ""
+
+  if (reasoning) {
+    if (!streamedReasoning) {
+      writeReasoningBody(response, streamBase, reasoning)
+    } else if (reasoning.startsWith(streamedReasoning) && reasoning.length > streamedReasoning.length) {
+      writeReasoningDelta(response, streamBase, reasoning.slice(streamedReasoning.length))
+    } else if (retryReasoningPending && !streamedReasoning.startsWith(reasoning)) {
+      writeReasoningDelta(response, streamBase, `\n\n${reasoning}`)
+    }
+  }
 
   if (Array.isArray(tool_calls) && tool_calls.length > 0) {
     if (content) {
@@ -960,11 +1034,6 @@ export function normalizeToolCallArguments(toolCalls, tools = []) {
 }
 
 export function isCompactionRequest(body) {
-  // Compaction is sent with empty/absent tools (noTools corroboration).
-  if (Array.isArray(body?.tools) && body.tools.length > 0) {
-    return false
-  }
-
   const messages = Array.isArray(body?.messages) ? body.messages : []
   let lastUserContent = null
 
@@ -979,16 +1048,101 @@ export function isCompactionRequest(body) {
     return false
   }
 
-  // Both anchors must appear in the LAST user message (confirmed against a captured log).
-  return COMPACTION_PROMPT_ANCHORS.every((anchor) => lastUserContent.includes(anchor))
+  const matched =
+    COMPACTION_PROMPT_ANCHORS_V1.every((anchor) => lastUserContent.includes(anchor)) ||
+    (lastUserContent.includes(COMPACTION_PROMPT_ANCHORS_V2_CORE) &&
+      COMPACTION_PROMPT_ANCHORS_V2_MARKERS.some((anchor) => lastUserContent.includes(anchor))) ||
+    // OpenCode 2.2.5's second compaction attempt when the model missed template section headings.
+    COMPACTION_NUDGE_ANCHORS.every((anchor) => lastUserContent.includes(anchor))
+  if (!matched) return false
+
+  // Tool-less requests keep the original compaction contract.
+  if (!Array.isArray(body?.tools) || body.tools.length === 0) return true
+
+  // OpenCode 2.2.5 forwards `tools` on compaction for upstream prompt-cache reuse. A chat turn that
+  // merely quotes the prompt must not be hijacked, so with tools present the last user message must
+  // be the generated compaction prompt itself.
+  const text = lastUserContent.trimStart()
+  return COMPACTION_PROMPT_PREFIXES.some((prefix) => text.startsWith(prefix))
+}
+
+// Opening lines of generated compaction prompts: core's buildPrompt, OpenCode 2.2.5's summary
+// request, and its template-nudge retry.
+const COMPACTION_PROMPT_PREFIXES = [
+  "Here is the conversation so far:",
+  "You MUST summarize the conversation",
+  COMPACTION_NUDGE_ANCHORS[0],
+]
+
+export function isSummaryRequest(body) {
+  if (Array.isArray(body?.tools) && body.tools.length > 0) {
+    return false
+  }
+  return (
+    Array.isArray(body?.messages) &&
+    body.messages.some(
+      (message) => message?.role === "system" && stringContent(message.content).includes(SUMMARY_SYSTEM_ANCHOR),
+    )
+  )
+}
+
+const THINKING_BLOCK_RE = /<(think|thinking)>([\s\S]*?)<\/\1>/gi
+
+function hasOpenThinkingTag(text) {
+  const value = String(text || "")
+  const openMatches = value.match(/<(?:think|thinking)\b[^>]*>/gi) || []
+  const closeMatches = value.match(/<\/(?:think|thinking)>/gi) || []
+  if (openMatches.length > closeMatches.length) return true
+  // Hold back a partial opening tag at the very start of the stream (e.g. "<thi").
+  const trimmed = value.trimStart()
+  return trimmed.startsWith("<") && trimmed.length < 10 && /^<(?:t(?:h(?:i(?:n(?:k(?:i(?:n(?:g)?)?)?)?)?)?)?)?$/i.test(trimmed)
+}
+
+function stripClosedThinkingTags(text) {
+  return String(text || "").replace(THINKING_BLOCK_RE, "").trimStart()
+}
+
+export function extractReasoningFromMessage(message, wireThinking = "") {
+  const blocks = []
+  const wire = typeof wireThinking === "string" ? wireThinking.trim() : ""
+  if (wire) blocks.push(wire)
+
+  let content = typeof message?.content === "string" ? message.content : message?.content ?? null
+  if (typeof content === "string" && /<(?:think|thinking)>/i.test(content)) {
+    const inlineThoughts = []
+    const cleaned = content
+      .replace(THINKING_BLOCK_RE, (_match, _tag, inner) => {
+        const trimmed = String(inner || "").trim()
+        if (trimmed) inlineThoughts.push(trimmed)
+        return ""
+      })
+      .trim()
+    for (const thought of inlineThoughts) {
+      if (!blocks.some((existing) => existing === thought || existing.includes(thought))) {
+        blocks.push(thought)
+      }
+    }
+    content = cleaned
+  }
+
+  const reasoning_content = blocks.join("\n\n").trim()
+  if (!reasoning_content) return message
+  return {
+    ...message,
+    content,
+    reasoning_content,
+  }
 }
 
 // Compaction summaries must come back as clean Markdown so OpenCode renders them as an
-// invisible summary. CookieMonster coding agents may emit tool-call XML/JSON and
-// chatter; strip that so the summary isn't parsed into a tool-calling turn.
+// invisible summary. CookieMonster coding agents may emit tool-call XML/JSON, thinking tags,
+// completion markers, <template> wrappers, or outer markdown fences; strip them so OpenCode's
+// section-heading validation always succeeds.
 export function sanitizeCompactionSummary(finalText, toolCallParts = {}) {
   let text = typeof finalText === "string" ? finalText : ""
 
+  // Drop inline thinking/reasoning blocks if emitted in text.
+  text = text.replace(THINKING_BLOCK_RE, "")
   // Drop fenced blocks that wrap tool-call XML (so no empty code fence remains).
   text = text.replace(/\x60{3}[a-zA-Z]*\s*<function_calls>[\s\S]*?<\/function_calls>\s*\x60{3}/gi, "")
   // Drop complete Anthropic-style tool-call XML blocks.
@@ -997,8 +1151,18 @@ export function sanitizeCompactionSummary(finalText, toolCallParts = {}) {
   text = text.replace(/<function_calls>[\s\S]*$/i, "")
   // Drop trailing tool-call JSON objects (e.g. {"type":"tool_call","tool":"..."}).
   text = text.replace(/\{[^{}]*"type"\s*:\s*"tool_call"[\s\S]*?\}\s*$/g, "")
+  // Drop trailing completion protocol marker if the agent echoed it.
+  text = text.replace(new RegExp(`(?:\\r?\\n)?${CM_TASK_COMPLETE_PROTOCOL}\\s*$`), "")
+  // Drop <template>...</template> wrapper tags that OpenCode explicitly asks to omit.
+  text = text.replace(/<\/?template>/gi, "")
 
   text = text.trim()
+
+  // Unwrap an outer markdown code fence (```markdown ... ```) so "## Objective" starts at line 0.
+  const fenced = text.match(/^\x60{3}(?:markdown|md)?\s*\r?\n([\s\S]*?)\r?\n\x60{3}$/i)
+  if (fenced?.[1]) {
+    text = fenced[1].trim()
+  }
 
   return text
 }
@@ -1007,7 +1171,11 @@ export function isTitleGenerationRequest(body) {
   return (
     Array.isArray(body?.messages) &&
     body.messages.some(
-      (message) => message?.role === "system" && /You are a title generator\./i.test(stringContent(message.content)),
+      (message) =>
+        message?.role === "system" &&
+        /(?:You are a title generator\.|You name conversations so the user can find them later)/i.test(
+          stringContent(message.content),
+        ),
     )
   )
 }
@@ -1020,9 +1188,37 @@ export function generateLocalTitle(body) {
         .filter(Boolean)
         .at(-1)
     : ""
-  const title = summarizeTitleText(latestUserText || "Conversation")
+  const extracted = extractTitleSourceText(latestUserText || "")
+  const title = summarizeTitleText(extracted || "Conversation")
 
   return title || "Conversation"
+}
+
+function extractTitleSourceText(raw) {
+  const text = String(raw || "").trim()
+  if (!text) return ""
+
+  // OpenCode 2.2.5 wraps the first user message in <message>...</message>.
+  const messageMatch = text.match(/<message>\s*([\s\S]*?)\s*<\/message>/i)
+  if (messageMatch?.[1]?.trim()) {
+    return messageMatch[1].trim()
+  }
+
+  // OpenCode 2.2.5 also supports <conversation>\nOriginal request:\n...\n</conversation>.
+  const conversationMatch = text.match(/<conversation>\s*([\s\S]*?)\s*<\/conversation>/i)
+  if (conversationMatch?.[1]?.trim()) {
+    const inner = conversationMatch[1].trim()
+    const originalMatch = inner.match(/Original request:\s*([\s\S]*?)(?:\n\s*\n|Latest (?:assistant|user)|$)/i)
+    if (originalMatch?.[1]?.trim()) {
+      return originalMatch[1].trim()
+    }
+    return inner
+  }
+
+  return text
+    .replace(/^Here is the first message of the conversation:\s*/i, "")
+    .replace(/\s*Reply with only the title\.?\s*$/i, "")
+    .trim()
 }
 
 function summarizeTitleText(text) {

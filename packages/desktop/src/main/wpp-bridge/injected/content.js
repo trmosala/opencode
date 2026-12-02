@@ -340,6 +340,7 @@
 
     const responseSource = networkResponse.responseSource || "network"
     const finalText = networkResponse.finalText || ""
+    const finalThinking = networkResponse.finalThinking || ""
     const toolCallParts = networkResponse.toolCallParts || {}
     const alternateAssistantTexts = Object.values(networkResponse.alternateAssistantTexts || {})
     const wireModel = networkResponse.model || null
@@ -351,6 +352,7 @@
     return {
       ok: true,
       finalText,
+      finalThinking,
       toolCallParts,
       alternateAssistantTexts,
       responseSource,
@@ -413,6 +415,7 @@
       },
       response: {
         finalText,
+        finalThinking,
         toolCallParts,
         alternateAssistantTexts,
         finishReason: networkResponse.finishReason || null,
@@ -491,13 +494,14 @@
 
   function nextProgressFrame(record, lastSeq = 0) {
     const finalText = typeof record?.finalText === "string" ? record.finalText : ""
+    const finalThinking = typeof record?.finalThinking === "string" ? record.finalThinking : ""
     const seq = Number(record?.eventCount ?? record?.counts?.eventCount ?? 0)
 
-    if (!finalText || !Number.isFinite(seq) || seq <= Number(lastSeq || 0)) {
+    if ((!finalText && !finalThinking) || !Number.isFinite(seq) || seq <= Number(lastSeq || 0)) {
       return null
     }
 
-    return { seq, finalText, phase: "streaming" }
+    return { seq, finalText, finalThinking, phase: finalText ? "streaming" : "thinking" }
   }
   function updateRecorderStatus(data) {
     if (data.status === "ready") {
