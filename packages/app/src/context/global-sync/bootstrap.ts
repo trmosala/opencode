@@ -78,8 +78,27 @@ function waitForPaint() {
   })
 }
 
+export function isAbortError(error: unknown): boolean {
+  if (!error || typeof error !== "object") return false
+  const err = error as { name?: unknown; message?: unknown; cause?: unknown }
+  if (err.name === "AbortError") return true
+  if (err.name === "CancelledError") return true
+  // Match only whole runtime abort messages so real errors that mention "aborted" still surface.
+  if (
+    typeof err.message === "string" &&
+    /^(?:(?:this|the) operation was aborted|signal is aborted without reason|the user aborted a request|aborted|cancellederror)\.?$/i.test(
+      err.message.trim(),
+    )
+  )
+    return true
+  return isAbortError(err.cause)
+}
+
 function errors(list: PromiseSettledResult<unknown>[]) {
-  return list.filter((item): item is PromiseRejectedResult => item.status === "rejected").map((item) => item.reason)
+  return list
+    .filter((item): item is PromiseRejectedResult => item.status === "rejected")
+    .map((item) => item.reason)
+    .filter((reason) => !isAbortError(reason))
 }
 
 const providerRev = new Map<string, number>()
@@ -592,6 +611,7 @@ export async function bootstrapDirectory(input: {
         input.queryClient
           .fetchQuery(loadProvidersQuery(input.scope, input.directory, input.api, input.sdk, input.protocol))
           .catch((err) => {
+            if (isAbortError(err)) return
             const project = getFilename(input.directory)
             showToast({
               variant: "error",
