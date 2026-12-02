@@ -205,7 +205,9 @@ export async function handleChatCompletions(request, response, body, { bridge = 
       : { mode: "fresh", sinceIndex: 0 }
     const continueThread = thread.mode === "continue"
     let retainedContext = continueThread ? threadContextUsage(sessionKey) : undefined
-    const purpose = isCompaction ? "compaction" : isSummary ? "summary" : "chat"
+    // Background summaries travel as `compaction`: WPP_AGENT_SYSTEM_PROMPT.md defines only chat,
+    // compaction, and title, and compaction already means "return only the summary, no tools".
+    const purpose = isCompaction || isSummary ? "compaction" : "chat"
     let prompt = serializeChatCompletionRequest(body, { purpose, sinceIndex: thread.sinceIndex })
     // The full conversation is replayed, but images are only attached for the
     // latest user turn — earlier images remain text placeholders in the serialized history.
@@ -260,6 +262,7 @@ export async function handleChatCompletions(request, response, body, { bridge = 
     // progress path for profiles that do not opt into commentary-phase recovery.
     let streamProgressEnabled = Boolean(streamSession) && (!hasTools || !commentaryPhase)
     let streamedReasoning = ""
+    let retryReasoningPending = false
     let finalTurnContinued = continueThread
 
     const bridgeOptionsFor = (runContinueThread, attempt) => ({
@@ -279,14 +282,22 @@ export async function handleChatCompletions(request, response, body, { bridge = 
       onProgress:
         streamSession && streamProgressEnabled
           ? (frame) => {
-              if (typeof frame.finalThinking === "string" && frame.finalThinking.length > streamedReasoning.length) {
-                const reasoningDelta = frame.finalThinking.startsWith(streamedReasoning)
-                  ? frame.finalThinking.slice(streamedReasoning.length)
-                  : ""
-                if (reasoningDelta) {
+              if (typeof frame.finalThinking === "string" && frame.finalThinking) {
+                const samePrefix = frame.finalThinking.startsWith(streamedReasoning)
+                const growingPrefix = streamedReasoning.startsWith(frame.finalThinking)
+                if (samePrefix && frame.finalThinking.length > streamedReasoning.length) {
+                  const reasoningDelta = frame.finalThinking.slice(streamedReasoning.length)
+                  // Reasoning-only frames never mark the attempt as streamed: no answer prose has reached
+                  // the client yet, so a capture failure before the answer keeps its one fresh replay.
                   streamedReasoning = frame.finalThinking
-                  attempt.streamed = true
+                  retryReasoningPending = false
                   writeReasoningDelta(response, streamBase, reasoningDelta)
+                } else if (retryReasoningPending && !samePrefix && !growingPrefix) {
+                  // Fresh replay opened a new WPP thread whose thoughts diverged from the discarded
+                  // attempt; separate cleanly instead of silently dropping attempt 2's reasoning.
+                  streamedReasoning = frame.finalThinking
+                  retryReasoningPending = false
+                  writeReasoningDelta(response, streamBase, `\n\n${frame.finalThinking}`)
                 }
               }
               if (typeof frame.finalText === "string" && frame.finalText && !hasOpenThinkingTag(frame.finalText)) {
@@ -389,7 +400,9 @@ export async function handleChatCompletions(request, response, body, { bridge = 
           context = buildContextMetrics(body, { prompt, serializableMessages, images })
           streamSession = isCompaction ? null : createStreamSession({ sentenceQuarantine: hasTools })
           streamProgressEnabled = Boolean(streamSession) && (!hasTools || !commentaryPhase)
-          streamedReasoning = ""
+          // Keep streamedReasoning: reasoning already sent to the client cannot be recalled, so the
+          // replay emits only past a matching prefix or appends after a separator if thoughts diverge.
+          retryReasoningPending = streamedReasoning.length > 0
           try {
             o1CodeRun = await validateBridgeRun(await runBridgeTurn(prompt, false))
             failure = null
@@ -577,6 +590,7 @@ export async function handleChatCompletions(request, response, body, { bridge = 
         finalizeStreamedCompletion(response, streamBase, {
           streamSession,
           streamedReasoning,
+          retryReasoningPending,
           normalized,
           finishReason,
           usage,
@@ -893,7 +907,16 @@ function createStreamSession({ sentenceQuarantine = false } = {}) {
 function finalizeStreamedCompletion(
   response,
   streamBase,
-  { streamSession, streamedReasoning = "", normalized, finishReason, usage, recoveryReplay = false, includeUsage },
+  {
+    streamSession,
+    streamedReasoning = "",
+    retryReasoningPending = false,
+    normalized,
+    finishReason,
+    usage,
+    recoveryReplay = false,
+    includeUsage,
+  },
 ) {
   const tool_calls = normalized.tool_calls
   const content = normalized.content || ""
@@ -904,6 +927,8 @@ function finalizeStreamedCompletion(
       writeReasoningBody(response, streamBase, reasoning)
     } else if (reasoning.startsWith(streamedReasoning) && reasoning.length > streamedReasoning.length) {
       writeReasoningDelta(response, streamBase, reasoning.slice(streamedReasoning.length))
+    } else if (retryReasoningPending && !streamedReasoning.startsWith(reasoning)) {
+      writeReasoningDelta(response, streamBase, `\n\n${reasoning}`)
     }
   }
 
@@ -1023,26 +1048,31 @@ export function isCompactionRequest(body) {
     return false
   }
 
-  // OpenCode 2.2.5 forwards `tools` on compaction for upstream prompt-cache reuse, so match the
-  // compaction prompt contract directly instead of rejecting non-empty `body.tools`.
-  if (COMPACTION_PROMPT_ANCHORS_V1.every((anchor) => lastUserContent.includes(anchor))) {
-    return true
-  }
+  const matched =
+    COMPACTION_PROMPT_ANCHORS_V1.every((anchor) => lastUserContent.includes(anchor)) ||
+    (lastUserContent.includes(COMPACTION_PROMPT_ANCHORS_V2_CORE) &&
+      COMPACTION_PROMPT_ANCHORS_V2_MARKERS.some((anchor) => lastUserContent.includes(anchor))) ||
+    // OpenCode 2.2.5's second compaction attempt when the model missed template section headings.
+    COMPACTION_NUDGE_ANCHORS.every((anchor) => lastUserContent.includes(anchor))
+  if (!matched) return false
 
-  if (
-    lastUserContent.includes(COMPACTION_PROMPT_ANCHORS_V2_CORE) &&
-    COMPACTION_PROMPT_ANCHORS_V2_MARKERS.some((anchor) => lastUserContent.includes(anchor))
-  ) {
-    return true
-  }
+  // Tool-less requests keep the original compaction contract.
+  if (!Array.isArray(body?.tools) || body.tools.length === 0) return true
 
-  // OpenCode 2.2.5's second compaction attempt when the model missed template section headings.
-  if (COMPACTION_NUDGE_ANCHORS.every((anchor) => lastUserContent.includes(anchor))) {
-    return true
-  }
-
-  return false
+  // OpenCode 2.2.5 forwards `tools` on compaction for upstream prompt-cache reuse. A chat turn that
+  // merely quotes the prompt must not be hijacked, so with tools present the last user message must
+  // be the generated compaction prompt itself.
+  const text = lastUserContent.trimStart()
+  return COMPACTION_PROMPT_PREFIXES.some((prefix) => text.startsWith(prefix))
 }
+
+// Opening lines of generated compaction prompts: core's buildPrompt, OpenCode 2.2.5's summary
+// request, and its template-nudge retry.
+const COMPACTION_PROMPT_PREFIXES = [
+  "Here is the conversation so far:",
+  "You MUST summarize the conversation",
+  COMPACTION_NUDGE_ANCHORS[0],
+]
 
 export function isSummaryRequest(body) {
   if (Array.isArray(body?.tools) && body.tools.length > 0) {

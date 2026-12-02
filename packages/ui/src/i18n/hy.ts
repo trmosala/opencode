@@ -94,7 +94,6 @@ export const dict: Record<string, string> = {
   "ui.messagePart.review.title": "Դիտեք ձեր պատասխանները",
   "ui.messagePart.questions.dismissed": "Հարցերը մերժված են",
   "ui.messagePart.compaction": "Նիստը կոմպակտացված",
-  "ui.messagePart.reasoning.title": "Thought process",
   "ui.messagePart.context.read.one": "{{count}} կարդալ",
   "ui.messagePart.context.read.other": "{{count}} կարդում",
   "ui.messagePart.context.search.one": "{{count}} որոնում",

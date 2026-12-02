@@ -1588,7 +1588,112 @@ describe("OpenCode 2.2.5 compaction, title, summary, and reasoning handling", ()
     )
     expect(response.statusCode).toBe(200)
     expect(calls[0].options.sessionKey).toBe("")
-    expect(calls[0].prompt.purpose).toBe("summary")
+    // Summary turns use the existing `compaction` wire purpose, which the WPP contract defines.
+    expect(calls[0].prompt.purpose).toBe("compaction")
+    expect(calls[0].prompt.tools).toEqual([])
+  })
+
+  test("does not treat a tool-bearing chat turn that quotes the compaction prompt as compaction", () => {
+    expect(isCompactionRequest(toolBody(user(`Why does this prompt break the proxy?\n\n${compaction225User}`)))).toBe(
+      false,
+    )
+    expect(isCompactionRequest(toolBody(user(`Look at this retry text: ${compaction225Nudge}`)))).toBe(false)
+    // Tool-less requests keep the original contract.
+    expect(isCompactionRequest(body(user(compaction225User)))).toBe(true)
+    // Core's generated prompt is still detected when tools are forwarded.
+    const corePrompt = [
+      "Here is the conversation so far:",
+      "[User]: hi",
+      "Output exactly the Markdown structure shown inside the template and keep the section order unchanged.",
+      "- Do not mention the summary process or that context was compacted.",
+    ].join("\n\n")
+    expect(isCompactionRequest(toolBody(user(corePrompt)))).toBe(true)
+  })
+
+  test("keeps the fresh replay when only reasoning streamed before a pre-submit failure", async () => {
+    const calls = []
+    const response = fakeResponse()
+    const bridge = {
+      hasSession: () => false,
+      run: async (_prompt, options) => {
+        calls.push(options)
+        if (calls.length === 1) {
+          options.onProgress?.({ seq: 1, finalText: "", finalThinking: "Checking the request." })
+          throw typedError("o1_code_recorder_not_armed")
+        }
+        return bridgeRun("Recovered answer.")
+      },
+    }
+
+    await withNoRunLogs(() =>
+      handleChatCompletions({ headers: {} }, response, { ...body(user("explain")), stream: true }, { bridge }),
+    )
+
+    expect(calls).toHaveLength(2)
+    const content = response.body
+      .split("\n\n")
+      .filter((chunk) => chunk.startsWith("data: ") && !chunk.includes("[DONE]"))
+      .map((chunk) => JSON.parse(chunk.slice(6)).choices?.[0]?.delta?.content || "")
+      .join("")
+    expect(content).toBe("Recovered answer.")
+  })
+
+  test("does not duplicate reasoning that streamed before a fresh replay", async () => {
+    const calls = []
+    const response = fakeResponse()
+    const bridge = {
+      hasSession: () => false,
+      run: async (_prompt, options) => {
+        calls.push(options)
+        options.onProgress?.({ seq: 1, finalText: "", finalThinking: "Checking the request." })
+        if (calls.length === 1) throw typedError("o1_code_recorder_not_armed")
+        options.onProgress?.({ seq: 2, finalText: "", finalThinking: "Checking the request. Then answering." })
+        return bridgeRun("Recovered answer.", { finalThinking: "Checking the request. Then answering." })
+      },
+    }
+
+    await withNoRunLogs(() =>
+      handleChatCompletions({ headers: {} }, response, { ...body(user("explain")), stream: true }, { bridge }),
+    )
+
+    expect(calls).toHaveLength(2)
+    const deltas = response.body
+      .split("\n\n")
+      .filter((chunk) => chunk.startsWith("data: ") && !chunk.includes("[DONE]"))
+      .map((chunk) => JSON.parse(chunk.slice(6)).choices?.[0]?.delta || {})
+    expect(deltas.map((d) => d.reasoning_content || "").join("")).toBe("Checking the request. Then answering.")
+    expect(deltas.map((d) => d.content || "").join("")).toBe("Recovered answer.")
+  })
+
+  test("preserves divergent reasoning produced on a fresh replay after a separator", async () => {
+    const calls = []
+    const response = fakeResponse()
+    const bridge = {
+      hasSession: () => false,
+      run: async (_prompt, options) => {
+        calls.push(options)
+        if (calls.length === 1) {
+          options.onProgress?.({ seq: 1, finalText: "", finalThinking: "Initial thought." })
+          throw typedError("o1_code_recorder_not_armed")
+        }
+        options.onProgress?.({ seq: 2, finalText: "", finalThinking: "Fresh thread thought." })
+        return bridgeRun("Recovered answer.", { finalThinking: "Fresh thread thought. Final step." })
+      },
+    }
+
+    await withNoRunLogs(() =>
+      handleChatCompletions({ headers: {} }, response, { ...body(user("explain")), stream: true }, { bridge }),
+    )
+
+    expect(calls).toHaveLength(2)
+    const deltas = response.body
+      .split("\n\n")
+      .filter((chunk) => chunk.startsWith("data: ") && !chunk.includes("[DONE]"))
+      .map((chunk) => JSON.parse(chunk.slice(6)).choices?.[0]?.delta || {})
+    expect(deltas.map((d) => d.reasoning_content || "").join("")).toBe(
+      "Initial thought.\n\nFresh thread thought. Final step.",
+    )
+    expect(deltas.map((d) => d.content || "").join("")).toBe("Recovered answer.")
   })
 
   test("extracts wire finalThinking and inline <think> tags into reasoning_content", async () => {

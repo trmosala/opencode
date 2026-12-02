@@ -21,7 +21,6 @@ import { Accordion } from "@opencode-ai/ui/accordion"
 import { Button } from "@opencode-ai/ui/button"
 import { Card } from "@opencode-ai/ui/card"
 import {
-  collectIntermediateAssistantTextPartIDs,
   ContextToolGroup,
   Message,
   MessageDivider,
@@ -370,6 +369,7 @@ export function MessageTimeline(props: {
   })
   const activeMessageID = projection.activeMessageID
   const assistantMessagesByParent = projection.assistantMessagesByParent
+  const intermediateThoughtPartIDs = projection.intermediateThoughtPartIDs
   const lastAssistantGroupKey = projection.lastAssistantGroupKey
   const messageByID = projection.messageByID
   const messageLastRowIndex = projection.messageLastRowIndex
@@ -1003,16 +1003,6 @@ export function MessageTimeline(props: {
     }
   }
 
-  const intermediateThoughtPartIDs = (userMessageID: string) => {
-    const messages = assistantMessagesByParent().get(userMessageID) ?? emptyAssistantMessages
-    return collectIntermediateAssistantTextPartIDs(
-      messages.map((message) => ({
-        messageID: message.id,
-        parts: getMsgParts(message.id),
-      })),
-    )
-  }
-
   const renderAssistantPartGroup = (row: Accessor<TimelineRowMap["AssistantPart"]>, onSizeChange?: () => void) => {
     if (row().group.type === "context") {
       const parts = createMemo(() => {
@@ -1059,7 +1049,7 @@ export function MessageTimeline(props: {
     const collapsedThought = createMemo(() => {
       const item = part()
       if (!item || item.type !== "text") return false
-      return intermediateThoughtPartIDs(row().userMessageID).has(item.id)
+      return intermediateThoughtPartIDs().has(item.id)
     })
 
     return (

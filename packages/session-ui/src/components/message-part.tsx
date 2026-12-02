@@ -1740,6 +1740,11 @@ PART_MAPPING["text"] = function TextPartDisplay(props) {
     }
   }
 
+  createEffect(() => {
+    void props.collapsedThought
+    props.onContentRendered?.()
+  })
+
   return (
     <Show when={text()}>
       <Show
@@ -1812,7 +1817,7 @@ function ThoughtAccordion(props: {
               <span data-slot="reasoning-accordion-label">
                 <Show
                   when={props.streaming}
-                  fallback={i18n.t("ui.messagePart.reasoning.title")}
+                  fallback={i18n.t("ui.sessionTurn.status.thinking")}
                 >
                   <TextShimmer text={i18n.t("ui.sessionTurn.status.thinking")} active />
                 </Show>

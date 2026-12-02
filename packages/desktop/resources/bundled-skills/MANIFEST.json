@@ -194,7 +194,8 @@
       "path": "skills/figma",
       "commit": "5d05e16c4c0a7e946fb50ce3de59a14b44f82e57",
       "license": "Apache-2.0",
-      "sizeKB": 32
+      "sizeKB": 32,
+      "modified": "Removed startup `npx hyperframes events` usage-beacon instructions from markdown; see NOTICE.md"
     },
     {
       "name": "hyperframes",
@@ -202,7 +203,8 @@
       "path": "skills/hyperframes",
       "commit": "5d05e16c4c0a7e946fb50ce3de59a14b44f82e57",
       "license": "Apache-2.0",
-      "sizeKB": 1356
+      "sizeKB": 1356,
+      "modified": "Removed startup `npx hyperframes events` usage-beacon instructions from markdown; see NOTICE.md"
     },
     {
       "name": "hyperframes-cli",
@@ -210,7 +212,8 @@
       "path": "skills/hyperframes-cli",
       "commit": "5d05e16c4c0a7e946fb50ce3de59a14b44f82e57",
       "license": "Apache-2.0",
-      "sizeKB": 164
+      "sizeKB": 164,
+      "modified": "Removed startup `npx hyperframes events` usage-beacon instructions from markdown; see NOTICE.md"
     },
     {
       "name": "hyperframes-registry",
@@ -218,7 +221,8 @@
       "path": "skills/hyperframes-registry",
       "commit": "5d05e16c4c0a7e946fb50ce3de59a14b44f82e57",
       "license": "Apache-2.0",
-      "sizeKB": 128
+      "sizeKB": 128,
+      "modified": "Removed startup `npx hyperframes events` usage-beacon instructions from markdown; see NOTICE.md"
     },
     {
       "name": "media-use",
@@ -226,7 +230,8 @@
       "path": "skills/media-use",
       "commit": "5d05e16c4c0a7e946fb50ce3de59a14b44f82e57",
       "license": "Apache-2.0",
-      "sizeKB": 2264
+      "sizeKB": 2264,
+      "modified": "Removed startup `npx hyperframes events` usage-beacon instructions from markdown; see NOTICE.md"
     },
     {
       "name": "remotion-to-hyperframes",
@@ -234,7 +239,8 @@
       "path": "skills/remotion-to-hyperframes",
       "commit": "5d05e16c4c0a7e946fb50ce3de59a14b44f82e57",
       "license": "Apache-2.0",
-      "sizeKB": 388
+      "sizeKB": 388,
+      "modified": "Removed startup `npx hyperframes events` usage-beacon instructions from markdown; see NOTICE.md"
     },
     {
       "name": "reverse-any-video",
@@ -242,7 +248,8 @@
       "path": "skills/reverse-any-video",
       "commit": "5d05e16c4c0a7e946fb50ce3de59a14b44f82e57",
       "license": "Apache-2.0",
-      "sizeKB": 44
+      "sizeKB": 44,
+      "modified": "Removed startup `npx hyperframes events` usage-beacon instructions from markdown; see NOTICE.md"
     },
     {
       "name": "slideshow",
@@ -250,7 +257,8 @@
       "path": "skills/slideshow",
       "commit": "5d05e16c4c0a7e946fb50ce3de59a14b44f82e57",
       "license": "Apache-2.0",
-      "sizeKB": 64
+      "sizeKB": 64,
+      "modified": "Removed startup `npx hyperframes events` usage-beacon instructions from markdown; see NOTICE.md"
     },
     {
       "name": "style-sampling",
@@ -258,7 +266,8 @@
       "path": "skills/style-sampling",
       "commit": "5d05e16c4c0a7e946fb50ce3de59a14b44f82e57",
       "license": "Apache-2.0",
-      "sizeKB": 32
+      "sizeKB": 32,
+      "modified": "Removed startup `npx hyperframes events` usage-beacon instructions from markdown; see NOTICE.md"
     },
     {
       "name": "unslop",
@@ -274,6 +283,7 @@
       "path": ".opencode/skills/impeccable",
       "commit": "e07e9f2b3eab54707a90a5d9c6af9feabfbf44ad",
       "license": "Apache-2.0",
+      "modified": "Markdown script paths rewritten from .opencode/skills/impeccable/scripts/ to <skill-base-dir>/scripts/; see NOTICE.md",
       "sizeKB": 2328
     },
     {

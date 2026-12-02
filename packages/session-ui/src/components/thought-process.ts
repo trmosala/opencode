@@ -55,19 +55,19 @@ export function collectIntermediateAssistantTextPartIDs(
     }
   })
 
-  for (let i = 0; i < visibleEntries.length; i++) {
+  let seenTool = false
+  let maxStepSeen = -1
+  for (let i = visibleEntries.length - 1; i >= 0; i--) {
     const entry = visibleEntries[i]!
-    if (entry.kind !== "text") continue
-    let followedByToolOrLaterStep = false
-    for (let j = i + 1; j < visibleEntries.length; j++) {
-      const next = visibleEntries[j]!
-      if (next.kind === "tool" || next.stepIndex > entry.stepIndex) {
-        followedByToolOrLaterStep = true
-        break
+    if (entry.kind === "text") {
+      if (seenTool || maxStepSeen > entry.stepIndex) {
+        intermediate.add(entry.partID)
       }
+    } else {
+      seenTool = true
     }
-    if (followedByToolOrLaterStep) {
-      intermediate.add(entry.partID)
+    if (entry.stepIndex > maxStepSeen) {
+      maxStepSeen = entry.stepIndex
     }
   }
 

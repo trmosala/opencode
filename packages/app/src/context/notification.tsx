@@ -17,6 +17,7 @@ import { ServerConnection, useServer } from "./server"
 import { type DraftTab, useTabs } from "./tabs"
 import { requireServerKey } from "@/utils/session-route"
 import type { ServerScope } from "@/utils/server-scope"
+import { isAbortError } from "./global-sync/bootstrap"
 
 type NotificationBase = {
   directory?: string
@@ -374,13 +375,14 @@ function createServerNotificationState(input: {
   const isAbortedSessionError = (error: EventSessionError["properties"]["error"] | undefined) => {
     if (!error) return false
     if (typeof error === "object" && "name" in error && error.name === "MessageAbortedError") return true
+    if (isAbortError(error)) return true
     const message =
       typeof error === "string"
         ? error
         : typeof error === "object" && "data" in error && error.data && typeof error.data === "object" && "message" in error.data
           ? String(error.data.message ?? "")
           : ""
-    return /\b(?:aborted|cancelled|canceled)\b/i.test(message)
+    return Boolean(message) && isAbortError({ message })
   }
 
   const handleSessionError = (

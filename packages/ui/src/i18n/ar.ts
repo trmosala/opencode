@@ -99,7 +99,6 @@ export const dict = {
 
   "ui.messagePart.questions.dismissed": "تم إهمال الأسئلة",
   "ui.messagePart.compaction": "تم اختصار الجلسة",
-  "ui.messagePart.reasoning.title": "عملية التفكير",
   "ui.messagePart.context.read.one": "{{count}} قراءة",
   "ui.messagePart.context.read.zero": "{{count}} قراءة",
   "ui.messagePart.context.read.two": "عدد القراءات: {{count}}",

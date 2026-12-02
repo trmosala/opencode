@@ -82,7 +82,15 @@ export function isAbortError(error: unknown): boolean {
   if (!error || typeof error !== "object") return false
   const err = error as { name?: unknown; message?: unknown; cause?: unknown }
   if (err.name === "AbortError") return true
-  if (typeof err.message === "string" && /\b(?:aborted|abortError|cancelled)\b/i.test(err.message)) return true
+  if (err.name === "CancelledError") return true
+  // Match only whole runtime abort messages so real errors that mention "aborted" still surface.
+  if (
+    typeof err.message === "string" &&
+    /^(?:(?:this|the) operation was aborted|signal is aborted without reason|the user aborted a request|aborted|cancellederror)\.?$/i.test(
+      err.message.trim(),
+    )
+  )
+    return true
   return isAbortError(err.cause)
 }
 
@@ -591,22 +599,26 @@ export async function bootstrapDirectory(input: {
       () => Promise.resolve(input.loadSessions(input.directory)),
       input.mcp &&
         (() =>
-          input.queryClient
-            .fetchQuery(loadMcpQuery(input.scope, input.directory, input.api.mcp, input.sdk, input.protocol))
-            .catch((err) => {
-              if (!isAbortError(err)) console.warn("Failed to load MCP status during bootstrap", err)
-            })),
+          input.queryClient.fetchQuery(
+            loadMcpQuery(input.scope, input.directory, input.api.mcp, input.sdk, input.protocol),
+          )),
       input.mcp &&
         (() =>
-          input.queryClient
-            .fetchQuery(loadMcpResourcesQuery(input.scope, input.directory, input.api.mcp, input.sdk, input.protocol))
-            .catch((err) => {
-              if (!isAbortError(err)) console.warn("Failed to load MCP resources during bootstrap", err)
-            })),
+          input.queryClient.fetchQuery(
+            loadMcpResourcesQuery(input.scope, input.directory, input.api.mcp, input.sdk, input.protocol),
+          )),
       () =>
-        input.queryClient.fetchQuery(
-          loadProvidersQuery(input.scope, input.directory, input.api, input.sdk, input.protocol),
-        ),
+        input.queryClient
+          .fetchQuery(loadProvidersQuery(input.scope, input.directory, input.api, input.sdk, input.protocol))
+          .catch((err) => {
+            if (isAbortError(err)) return
+            const project = getFilename(input.directory)
+            showToast({
+              variant: "error",
+              title: input.translate("toast.project.reloadFailed.title", { project }),
+              description: formatServerError(err, input.translate),
+            })
+          }),
     ].filter(Boolean) as (() => Promise<any>)[]
 
     await waitForPaint()
