@@ -53,7 +53,9 @@ export function serializeChatCompletionRequest(body, { sinceIndex = 0, purpose =
   const state = { imageIndex: 0 }
   const delta = sinceIndex > 0
   const turnMessages = delta ? nonSystemMessages.slice(sinceIndex) : nonSystemMessages
-  const tools = serializeTools(body.tools)
+  // Compaction, title, and summary turns must never advertise tools or completion markers even when
+  // OpenCode 2.2.5 forwards tool schemas for upstream prompt-cache reuse.
+  const tools = purpose === "chat" ? serializeTools(body.tools) : []
   const toolInstructions =
     purpose === "chat" && tools.length > 0 ? toolCallInstructions(toolFormat, profile) : undefined
   const delegatedInstructions = systemMessages

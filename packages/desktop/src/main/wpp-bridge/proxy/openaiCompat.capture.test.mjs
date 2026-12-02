@@ -8,8 +8,14 @@ import { MODEL_PROFILES } from "./modelProfiles.mjs"
 // packages/desktop/test/preload.ts supplies it before any test file links.
 
 const {
+  extractReasoningFromMessage,
+  generateLocalTitle,
   handleChatCompletions,
+  isCompactionRequest,
+  isSummaryRequest,
+  isTitleGenerationRequest,
   loginRequiredFailure,
+  sanitizeCompactionSummary,
   shouldRetryFreshReplay,
   shouldRecoverIncompleteTask,
   shouldRecoverMissingRequiredToolCall,
@@ -1406,6 +1412,7 @@ function bridgeRun(content, extraResponse = {}) {
   return {
     response: {
       finalText: content,
+      finalThinking: "",
       toolCallParts: {},
       source: "network",
       capture: {
@@ -1417,6 +1424,209 @@ function bridgeRun(content, extraResponse = {}) {
     },
   }
 }
+
+describe("OpenCode 2.2.5 compaction, title, summary, and reasoning handling", () => {
+  const compaction225User = [
+    "You MUST summarize the conversation above into a structured summary that will be given to another agent to resume the work.",
+    "You MUST use this format for your response (you may omit sections that aren't applicable). Do not include the <template> tags in your response.",
+    "<template>\n## Objective\n- ...\n</template>",
+    "- Do not mention the summary process or that context was compacted.",
+    "Do not continue the task or call tools.",
+  ].join("\n\n")
+
+  const compaction225Nudge =
+    "The previous response did not fill in the required summary template. Do not call tools. Return the summary as text using the exact section headings from the template."
+
+  test("detects OpenCode 2.2.5 compaction requests even when tools are forwarded for cache reuse", async () => {
+    const reqBody = {
+      ...toolBody(user("Help me fix auth"), assistant("Checking auth."), user(compaction225User)),
+      stream: true,
+    }
+    expect(isCompactionRequest(reqBody)).toBe(true)
+    expect(
+      isCompactionRequest({
+        ...toolBody(user("Help me fix auth"), assistant("oops"), user(compaction225Nudge)),
+      }),
+    ).toBe(true)
+
+    const calls = []
+    const response = fakeResponse()
+    const bridge = {
+      hasSession: () => true,
+      run: async (prompt, options) => {
+        calls.push({ prompt: JSON.parse(prompt), options })
+        return bridgeRun(
+          "<think>Summarizing carefully.</think>\n```markdown\n<template>\n## Objective\n- Fix auth bug\n</template>\n```\nCM_TASK_COMPLETE_V1",
+        )
+      },
+    }
+
+    await withNoRunLogs(() =>
+      handleChatCompletions({ headers: { ...IDENTITY, "x-session-affinity": "sess-compact" } }, response, reqBody, {
+        bridge,
+      }),
+    )
+
+    expect(response.statusCode).toBe(200)
+    expect(calls).toHaveLength(1)
+    expect(calls[0].options.sessionKey).toBe("")
+    expect(calls[0].options.continueThread).toBe(false)
+    expect(calls[0].prompt.purpose).toBe("compaction")
+    expect(calls[0].prompt.tools).toEqual([])
+    expect(calls[0].prompt.completionProtocol).toBeUndefined()
+
+    const streamedText = response.body
+      .split("\n\n")
+      .filter((chunk) => chunk.startsWith("data: ") && !chunk.includes("[DONE]"))
+      .map((chunk) => JSON.parse(chunk.slice(6)).choices?.[0]?.delta?.content || "")
+      .join("")
+    expect(streamedText).toBe("## Objective\n- Fix auth bug")
+  })
+
+  test("sanitizeCompactionSummary strips thinking tags, template tags, code fences, and completion markers", () => {
+    const dirty = [
+      "<thinking>internal planning</thinking>",
+      "```markdown",
+      "<template>",
+      "## Objective",
+      "- Ship the fix",
+      "</template>",
+      "```",
+      "CM_TASK_COMPLETE_V1",
+    ].join("\n")
+    expect(sanitizeCompactionSummary(dirty)).toBe("## Objective\n- Ship the fix")
+  })
+
+  test("intercepts OpenCode 2.2.5 title generation locally without dispatching to WPP", async () => {
+    const titleReq = {
+      model: "CM_Gemini-3.7-Flash_Low",
+      messages: [
+        {
+          role: "system",
+          content: "You name conversations so the user can find them later in a list of past sessions.",
+        },
+        {
+          role: "user",
+          content:
+            "Here is the first message of the conversation:\n\n<message>\nFix session compaction breaking chat history\n</message>\n\nReply with only the title.",
+        },
+      ],
+    }
+
+    expect(isTitleGenerationRequest(titleReq)).toBe(true)
+    expect(generateLocalTitle(titleReq)).toBe("Fix session compaction breaking chat history")
+
+    const conversationTitleReq = {
+      model: "CM_Gemini-3.7-Flash_Low",
+      messages: [
+        {
+          role: "system",
+          content: "You name conversations so the user can find them later in a list of past sessions.",
+        },
+        {
+          role: "user",
+          content:
+            "<conversation>\nOriginal request:\nAdd Christmas hat to logo\n\nLatest assistant:\nDone!\n</conversation>\n\nReply with only the title.",
+        },
+      ],
+    }
+    expect(generateLocalTitle(conversationTitleReq)).toBe("Add Christmas hat to logo")
+
+    let bridgeCalled = false
+    const response = fakeResponse()
+    await withNoRunLogs(() =>
+      handleChatCompletions(
+        { headers: { ...IDENTITY, "x-session-affinity": "sess-title" } },
+        response,
+        titleReq,
+        {
+          bridge: {
+            hasSession: () => false,
+            run: async () => {
+              bridgeCalled = true
+              return bridgeRun("should not run")
+            },
+          },
+        },
+      ),
+    )
+
+    expect(bridgeCalled).toBe(false)
+    expect(response.statusCode).toBe(200)
+    expect(JSON.parse(response.body).choices[0].message.content).toBe("Fix session compaction breaking chat history")
+  })
+
+  test("routes OpenCode 2.2.5 background summary turns to an unpinned worker", async () => {
+    const summaryReq = {
+      model: "CM_Opus5.5-XHigh",
+      messages: [
+        {
+          role: "system",
+          content: "Summarize what was done in this conversation. Write like a pull request description.",
+        },
+        user("What changed?"),
+      ],
+    }
+    expect(isSummaryRequest(summaryReq)).toBe(true)
+    const calls = []
+    const response = fakeResponse()
+    await withNoRunLogs(() =>
+      handleChatCompletions(
+        { headers: { ...IDENTITY, "x-session-affinity": "sess-summary" } },
+        response,
+        summaryReq,
+        {
+          bridge: {
+            hasSession: () => true,
+            run: async (prompt, options) => {
+              calls.push({ prompt: JSON.parse(prompt), options })
+              return bridgeRun("Updated compaction handling.")
+            },
+          },
+        },
+      ),
+    )
+    expect(response.statusCode).toBe(200)
+    expect(calls[0].options.sessionKey).toBe("")
+    expect(calls[0].prompt.purpose).toBe("summary")
+  })
+
+  test("extracts wire finalThinking and inline <think> tags into reasoning_content", async () => {
+    expect(
+      extractReasoningFromMessage({ content: "<think>Step 1: inspect</think>\nFinal answer." }, "Wire thought"),
+    ).toEqual({
+      content: "Final answer.",
+      reasoning_content: "Wire thought\n\nStep 1: inspect",
+    })
+
+    const response = fakeResponse()
+    await withNoRunLogs(() =>
+      handleChatCompletions(
+        { headers: {} },
+        response,
+        { ...body(user("explain")), stream: true },
+        {
+          bridge: {
+            hasSession: () => false,
+            run: async () =>
+              bridgeRun("<think>Check the config first.</think>\nHere is the explanation.", {
+                finalThinking: "Evaluating request.",
+              }),
+          },
+        },
+      ),
+    )
+
+    const chunks = response.body
+      .split("\n\n")
+      .filter((chunk) => chunk.startsWith("data: ") && !chunk.includes("[DONE]"))
+      .map((chunk) => JSON.parse(chunk.slice(6)).choices?.[0]?.delta || {})
+    const reasoning = chunks.map((d) => d.reasoning_content || "").join("")
+    const content = chunks.map((d) => d.content || "").join("")
+    expect(reasoning).toBe("Evaluating request.\n\nCheck the config first.")
+    expect(content).toBe("Here is the explanation.")
+  })
+})
 
 function captureError(kind) {
   const error = new Error(kind)

@@ -58,6 +58,7 @@ export class ExtensionBridge {
 
     const seq = Number(frame.seq)
     const finalText = typeof frame.finalText === "string" ? frame.finalText : ""
+    const finalThinking = typeof frame.finalThinking === "string" ? frame.finalThinking : ""
 
     if (!Number.isFinite(seq)) {
       return { ok: true, matched: true, phaseOnly: true }
@@ -69,8 +70,9 @@ export class ExtensionBridge {
     }
 
     if (finalText) job.progressPhase = "streaming"
+    else if (finalThinking && !job.progressPhase) job.progressPhase = "thinking"
 
-    const next = { seq, finalText, phase: job.progressPhase || undefined }
+    const next = { seq, finalText, finalThinking, phase: job.progressPhase || undefined }
     this.lastProgress.set(jobId, next)
 
     const listeners = this.progressListeners.get(jobId)
@@ -559,6 +561,7 @@ function buildRunEnvelope(prompt, options, result, startedAt, transport = "exten
     },
     response: {
       finalText: result.finalText || result.response?.finalText || "",
+      finalThinking: result.finalThinking || result.response?.finalThinking || "",
       toolCallParts: result.toolCallParts || result.response?.toolCallParts || {},
       alternateAssistantTexts: result.alternateAssistantTexts || result.response?.alternateAssistantTexts || [],
       source: result.responseSource || null,

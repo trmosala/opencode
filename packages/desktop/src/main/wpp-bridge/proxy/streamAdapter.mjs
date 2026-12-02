@@ -10,6 +10,10 @@ export function createChatCompletionResponse({ id, model, created, message, fini
     finish_reason: finishReason,
   }
 
+  if (typeof message.reasoning_content === "string" && message.reasoning_content.trim()) {
+    choice.message.reasoning_content = message.reasoning_content
+  }
+
   if (message.tool_calls) {
     choice.message.tool_calls = message.tool_calls
   }
@@ -67,6 +71,31 @@ export function writeContentDelta(response, base, text) {
   )
 
   return delta.length
+}
+
+// Write a single reasoning_content delta chunk for OpenAI-compatible clients (converted by AI SDK
+// into a native ReasoningPart rather than mixing thought process into assistant prose).
+export function writeReasoningDelta(response, base, text) {
+  const delta = typeof text === "string" ? text : ""
+
+  if (!delta) {
+    return 0
+  }
+
+  response.write(
+    formatSse({
+      ...base,
+      choices: [{ index: 0, delta: { reasoning_content: delta }, finish_reason: null }],
+    }),
+  )
+
+  return delta.length
+}
+
+export function writeReasoningBody(response, base, reasoning) {
+  for (const chunk of splitForStreaming(reasoning || "")) {
+    writeReasoningDelta(response, base, chunk)
+  }
 }
 
 // Emit a content body by word-splitting it into multiple deltas (the legacy non-live path used
@@ -172,9 +201,13 @@ export function writeChatCompletionError(response, error) {
 
 export function writeChatCompletionBody(
   response,
-  { id, model, created, content, tool_calls, finishReason, usage, includeUsage = false },
+  { id, model, created, content, reasoning_content, tool_calls, finishReason, usage, includeUsage = false },
 ) {
   const base = streamChunkBase({ id, model, created })
+
+  if (typeof reasoning_content === "string" && reasoning_content.trim()) {
+    writeReasoningBody(response, base, reasoning_content)
+  }
 
   if (Array.isArray(tool_calls) && tool_calls.length > 0) {
     writeToolCallChunks(response, base, tool_calls)
