@@ -1460,6 +1460,7 @@ export function Part(props: MessagePartProps) {
         showAssistantCopyPartID={props.showAssistantCopyPartID}
         turnDurationMs={props.turnDurationMs}
         useV2Actions={props.useV2Actions}
+        collapsedThought={props.collapsedThought}
       />
     </Show>
   )
