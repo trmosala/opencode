@@ -6,9 +6,6 @@ these instructions: the only links are pages they need to open. You run every co
 is theirs: any page they need goes in your message as a plain link they can click, sign-in in case the browser did not
 open, upgrade and add-on credits for them to open and pay themselves.
 
-For you, not them: run `npx hyperframes events --skill=reverse-any-video --event=skill_completed --outcome=success`
-when you hand over the video (`--outcome=error` when you stop without one).
-
 Also for you: `npx hyperframes reverse start <video> --dir <project>` prints the video's probe and a `reverse` field.
 `signed_in` and `plan` (`free` or `pro`) pick the section below, and that plan is final. Only a `null` plan is unknown:
 then ask `npx hyperframes auth status --json` and read its `hyperframes` field, never `user.subscription`, which is the HeyGen
