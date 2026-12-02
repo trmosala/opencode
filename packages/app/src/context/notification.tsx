@@ -385,6 +385,9 @@ function createServerNotificationState(input: {
     return Boolean(message) && isAbortError({ message })
   }
 
+  const isWindowFocused = () =>
+    typeof document === "undefined" || (document.visibilityState === "visible" && document.hasFocus())
+
   const handleSessionError = (
     directory: string,
     event: { properties: { sessionID?: string; error?: EventSessionError["properties"]["error"] } },
@@ -398,14 +401,17 @@ function createServerNotificationState(input: {
       if (session?.parentID) return
 
       const viewed = viewedInCurrentSession(directory, sessionID)
-      if (!viewed && settings.sounds.errorsEnabled()) {
+      // Suppress sound/OS alert only when the user is actively looking at this session in a focused
+      // window; unfocused windows must still alert so background errors are never missed.
+      const activelyViewing = viewed && isWindowFocused()
+      if (!activelyViewing && settings.sounds.errorsEnabled()) {
         void playSoundById(settings.sounds.errors())
       }
 
       append({
         directory,
         time,
-        viewed,
+        viewed: activelyViewing,
         type: "error",
         session: sessionID ?? "global",
         error,
@@ -414,7 +420,7 @@ function createServerNotificationState(input: {
         session?.title ??
         (typeof error === "string" ? error : language.t("notification.session.error.fallbackDescription"))
       const href = sessionID ? `/${base64Encode(directory)}/session/${sessionID}` : `/${base64Encode(directory)}`
-      if (!viewed && settings.notifications.errors()) {
+      if (!activelyViewing && settings.notifications.errors()) {
         void platform.notify(language.t("notification.session.error.title"), description, () => input.navigate(href))
       }
     })
