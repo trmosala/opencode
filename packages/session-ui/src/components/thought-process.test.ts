@@ -62,3 +62,12 @@ describe("collectIntermediateAssistantTextPartIDs", () => {
     expect(withTodo.size).toBe(0)
   })
 })
+
+describe("Part collapsedThought wiring", () => {
+  test("Part forwards collapsedThought to Dynamic so TextPartDisplay renders ThoughtAccordion", async () => {
+    const source = await Bun.file(new URL("./message-part.tsx", import.meta.url)).text()
+    const match = source.match(/export function Part\(props: MessagePartProps\)[\s\S]*?<Dynamic([\s\S]*?)\/>/)
+    expect(match).not.toBeNull()
+    expect(match![1]).toContain("collapsedThought={props.collapsedThought}")
+  })
+})
