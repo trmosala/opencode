@@ -21,6 +21,7 @@ import { Accordion } from "@opencode-ai/ui/accordion"
 import { Button } from "@opencode-ai/ui/button"
 import { Card } from "@opencode-ai/ui/card"
 import {
+  collectIntermediateAssistantTextPartIDs,
   ContextToolGroup,
   Message,
   MessageDivider,
@@ -1002,6 +1003,16 @@ export function MessageTimeline(props: {
     }
   }
 
+  const intermediateThoughtPartIDs = (userMessageID: string) => {
+    const messages = assistantMessagesByParent().get(userMessageID) ?? emptyAssistantMessages
+    return collectIntermediateAssistantTextPartIDs(
+      messages.map((message) => ({
+        messageID: message.id,
+        parts: getMsgParts(message.id),
+      })),
+    )
+  }
+
   const renderAssistantPartGroup = (row: Accessor<TimelineRowMap["AssistantPart"]>, onSizeChange?: () => void) => {
     if (row().group.type === "context") {
       const parts = createMemo(() => {
@@ -1045,6 +1056,12 @@ export function MessageTimeline(props: {
       return partDefaultOpen(item, settings.general.shellToolPartsExpanded(), settings.general.editToolPartsExpanded())
     })
 
+    const collapsedThought = createMemo(() => {
+      const item = part()
+      if (!item || item.type !== "text") return false
+      return intermediateThoughtPartIDs(row().userMessageID).has(item.id)
+    })
+
     return (
       <Show when={message()}>
         {(message) => (
@@ -1056,6 +1073,7 @@ export function MessageTimeline(props: {
                 showAssistantCopyPartID={assistantCopyPartID(row().userMessageID)}
                 turnDurationMs={turnDurationMs(row().userMessageID)}
                 useV2Actions={settings.general.newLayoutDesigns()}
+                collapsedThought={collapsedThought()}
                 defaultOpen={defaultOpen()}
                 toolOpen={toolOpen[part().id] ?? defaultOpen()}
                 onToolOpenChange={(open) => setToolOpen(part().id, open)}

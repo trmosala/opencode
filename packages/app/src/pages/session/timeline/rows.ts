@@ -120,9 +120,11 @@ export namespace Timeline {
     const latestError = assistantMessages.at(-1)?.error
     const error = latestError?.name === "MessageAbortedError" ? undefined : latestError
 
+    // Reasoning parts always render inside a closed-by-default Thought process accordion,
+    // so include them regardless of the legacy inline showReasoningSummaries toggle.
     const assistantPartRefs = assistantMessages.flatMap((message, messageIndex) =>
       getMessageParts(message.id)
-        .filter((part) => renderable(part, showReasoning))
+        .filter((part) => renderable(part, true))
         .map((part) => ({ messageID: message.id, messageIndex, part })),
     )
     const assistantItems =
