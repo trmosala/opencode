@@ -17,6 +17,7 @@ import {
   bootstrapDirectory,
   bootstrapGlobal,
   clearProviderRev,
+  isAbortError,
   loadAgentsQuery,
   loadCommands,
   loadGlobalConfigQuery,
@@ -394,6 +395,7 @@ export function createServerSyncContextInner(serverSDK: ServerSDK) {
       )
         .then((commands) => setStore("command", commands))
         .catch((err) => {
+          if (isAbortError(err)) return
           showToast({
             variant: "error",
             title: language.t("toast.project.reloadFailed.title", { project: getFilename(directory) }),
@@ -476,6 +478,7 @@ export function createServerSyncContextInner(serverSDK: ServerSDK) {
               sessionMeta.set(key, { limit })
             })
             .catch((err) => {
+              if (isAbortError(err)) return
               console.error("Failed to load sessions", err)
               const project = getFilename(directory)
               showToast({

@@ -371,25 +371,39 @@ function createServerNotificationState(input: {
     })
   }
 
+  const isAbortedSessionError = (error: EventSessionError["properties"]["error"] | undefined) => {
+    if (!error) return false
+    if (typeof error === "object" && "name" in error && error.name === "MessageAbortedError") return true
+    const message =
+      typeof error === "string"
+        ? error
+        : typeof error === "object" && "data" in error && error.data && typeof error.data === "object" && "message" in error.data
+          ? String(error.data.message ?? "")
+          : ""
+    return /\b(?:aborted|cancelled|canceled)\b/i.test(message)
+  }
+
   const handleSessionError = (
     directory: string,
     event: { properties: { sessionID?: string; error?: EventSessionError["properties"]["error"] } },
     time: number,
   ) => {
+    const error = "error" in event.properties ? event.properties.error : undefined
+    if (isAbortedSessionError(error)) return
     const sessionID = event.properties.sessionID
     void lookup(directory, sessionID).then((session) => {
       if (meta.disposed) return
       if (session?.parentID) return
 
-      if (settings.sounds.errorsEnabled()) {
+      const viewed = viewedInCurrentSession(directory, sessionID)
+      if (!viewed && settings.sounds.errorsEnabled()) {
         void playSoundById(settings.sounds.errors())
       }
 
-      const error = "error" in event.properties ? event.properties.error : undefined
       append({
         directory,
         time,
-        viewed: viewedInCurrentSession(directory, sessionID),
+        viewed,
         type: "error",
         session: sessionID ?? "global",
         error,
@@ -398,7 +412,7 @@ function createServerNotificationState(input: {
         session?.title ??
         (typeof error === "string" ? error : language.t("notification.session.error.fallbackDescription"))
       const href = sessionID ? `/${base64Encode(directory)}/session/${sessionID}` : `/${base64Encode(directory)}`
-      if (settings.notifications.errors()) {
+      if (!viewed && settings.notifications.errors()) {
         void platform.notify(language.t("notification.session.error.title"), description, () => input.navigate(href))
       }
     })
