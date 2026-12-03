@@ -471,11 +471,24 @@ function parseJsonWithRawWindowsPathRepair(content) {
     }
   }
 
-  return JSON.parse(content)
+  try {
+    return JSON.parse(content)
+  } catch (error) {
+    if (!/[A-Za-z]:\\/.test(content)) throw error
+    const fallback = repairRawWindowsBackslashesInJsonStrings(content, hasLegacyWindowsBackslash)
+    if (fallback !== content && fallback !== repaired) {
+      try {
+        return JSON.parse(fallback)
+      } catch {
+        // Report the original parse error if legacy repair also fails.
+      }
+    }
+    throw error
+  }
 }
 
-function repairRawWindowsBackslashesInJsonStrings(content) {
-  if (typeof content !== "string" || !hasRawWindowsBackslash(content)) {
+function repairRawWindowsBackslashesInJsonStrings(content, needsRepair = hasRawWindowsBackslash) {
+  if (typeof content !== "string" || !needsRepair(content)) {
     return content
   }
 
@@ -511,7 +524,7 @@ function repairRawWindowsBackslashesInJsonStrings(content) {
     }
 
     const rawValue = content.slice(valueStart, index)
-    const value = hasRawWindowsBackslash(rawValue) ? rawValue.replace(/(^|[^\\])\\(?!\\)/g, "$1\\\\") : rawValue
+    const value = needsRepair(rawValue) ? rawValue.replace(/(^|[^\\])\\(?!\\)/g, "$1\\\\") : rawValue
 
     output += content[start] + value
 
@@ -526,6 +539,10 @@ function repairRawWindowsBackslashesInJsonStrings(content) {
 
 function hasRawWindowsBackslash(value) {
   return /[A-Za-z]:\\(?!\\)/.test(value)
+}
+
+function hasLegacyWindowsBackslash(value) {
+  return /[A-Za-z]:/.test(value) && /(^|[^\\])\\(?!\\)/.test(value)
 }
 
 function parseDelegatedAgentJson(content) {

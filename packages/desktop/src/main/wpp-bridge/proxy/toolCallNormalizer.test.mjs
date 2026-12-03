@@ -104,6 +104,14 @@ describe("JSON tool-call batches", () => {
 })
 
 describe("Windows paths in JSON tool arguments", () => {
+  test("repairs a Windows path with mixed escaping when plain JSON parsing fails", () => {
+    const response = normalizeAssistantMessage(
+      String.raw`{"type":"tool_call","tool":"read","args":{"path":"C:\\work\src\main.js"}}`,
+    )
+    expect(response.tool_calls?.map((call) => call.function.name)).toEqual(["read"])
+    expect(JSON.parse(response.tool_calls[0].function.arguments)).toEqual({ path: "C:\\work\\src\\main.js" })
+  })
+
   test("preserves the newline next to an escaped Windows path", () => {
     const response = normalizeAssistantMessage(
       String.raw`{"type":"tool_call","tool":"write","args":{"filePath":"a.txt","content":"C:\\work\nDone."}}`,
