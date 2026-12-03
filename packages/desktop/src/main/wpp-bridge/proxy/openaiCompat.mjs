@@ -514,18 +514,14 @@ export async function handleChatCompletions(request, response, body, { bridge = 
     const toolCallParts = o1CodeRun.response.toolCallParts
     // Compaction summaries must be returned as clean content (no tool_calls) so OpenCode
     // renders them as an invisible summary instead of a visible assistant/tool-calling turn.
-    const normalized = isCompaction
+    const rawNormalized = isCompaction
       ? {
           content: sanitizeCompactionSummary(finalText),
           tool_calls: undefined,
           finish_reason: "stop",
         }
-      : extractReasoningFromMessage(
-          stripTaskCompleteMarker(
-            chooseAssistantResponse(finalText, toolCallParts, alternateAssistantTexts(o1CodeRun)),
-          ),
-          finalThinking,
-        )
+      : stripTaskCompleteMarker(chooseAssistantResponse(finalText, toolCallParts, alternateAssistantTexts(o1CodeRun)))
+    const normalized = isCompaction ? rawNormalized : extractReasoningFromMessage(rawNormalized, finalThinking)
     if (!isCompaction) {
       normalizeToolCallArguments(normalized.tool_calls, body.tools)
     }
@@ -594,6 +590,7 @@ export async function handleChatCompletions(request, response, body, { bridge = 
           finishReason,
           usage,
           recoveryReplay: toolRecoveryCount > 0 || completionRecoveryCount > 0,
+          preserveIndentation: normalized.content !== rawNormalized.content,
           includeUsage: shouldIncludeStreamUsage(body),
         })
         return
@@ -911,6 +908,7 @@ function finalizeStreamedCompletion(
     finishReason,
     usage,
     recoveryReplay = false,
+    preserveIndentation = false,
     includeUsage,
   },
 ) {
@@ -926,6 +924,12 @@ function finalizeStreamedCompletion(
     } else if (retryReasoningPending && !streamedReasoning.startsWith(reasoning)) {
       writeReasoningDelta(response, streamBase, `\n\n${reasoning}`)
     }
+  }
+
+  // The whole-body writer drops leading whitespace. Emit it first for an answer stripped of thoughts.
+  if (preserveIndentation && (tool_calls?.length || recoveryReplay || !streamSession.hasStreamed())) {
+    const indentation = /^\s+(?=\S)/.exec(content)?.[0]
+    if (indentation) writeContentDelta(response, streamBase, indentation)
   }
 
   if (Array.isArray(tool_calls) && tool_calls.length > 0) {
@@ -944,7 +948,7 @@ function finalizeStreamedCompletion(
       writeContentDelta(response, streamBase, trailing)
     }
   } else {
-    writeContentDelta(response, streamBase, content)
+    writeContentBody(response, streamBase, content)
   }
 
   finishChatCompletion(response, streamBase, {
@@ -1086,24 +1090,28 @@ export function isSummaryRequest(body) {
 // Only a leading thought belongs to reasoning. Everything after the first prose is literal.
 function splitThinking(text) {
   const thoughts = []
-  let rest = text.trimStart()
+  let rest = text
   while (true) {
-    const opening = /^<(think|thinking)>/i.exec(rest)
+    const leading = rest.trimStart()
+    const opening = /^<(think|thinking)>/i.exec(leading)
     if (!opening) {
       const pending =
-        rest.length < "<thinking>".length && ["<think>", "<thinking>"].some((tag) => tag.startsWith(rest.toLowerCase()))
-      return { content: thoughts.length ? rest : text, thoughts, pending }
+        !leading ||
+        (leading.length < "<thinking>".length &&
+          ["<think>", "<thinking>"].some((tag) => tag.startsWith(leading.toLowerCase())))
+      const content = thoughts.length ? rest.replace(/^(?:[^\S\r\n]*(?:\r\n?|\n))+/, "") : text
+      return { content, thoughts, pending }
     }
 
-    const body = rest.slice(opening[0].length)
+    const body = leading.slice(opening[0].length)
     const close = new RegExp("</" + opening[1] + ">", "i").exec(body)
     if (!close) {
-      const prefix = thoughts.length ? "" : text.slice(0, text.length - rest.length)
+      const prefix = thoughts.length ? "" : text.slice(0, text.length - leading.length)
       return { content: prefix + body, thoughts, pending: true }
     }
 
     thoughts.push(body.slice(0, close.index))
-    rest = body.slice(close.index + close[0].length).trimStart()
+    rest = body.slice(close.index + close[0].length)
   }
 }
 
@@ -1135,8 +1143,7 @@ export function extractReasoningFromMessage(message, wireThinking = "") {
 export function sanitizeCompactionSummary(finalText) {
   let text = typeof finalText === "string" ? finalText : ""
 
-  // Remove closed thoughts anywhere in a summary, and keep the text after an unmatched tag.
-  text = text.replace(/<(think|thinking)>[\s\S]*?<\/\1>/gi, "").replace(/<\/?(?:think|thinking)>/gi, "")
+  text = splitThinking(text).content
   // Drop fenced blocks that wrap tool-call XML (so no empty code fence remains).
   text = text.replace(/\x60{3}[a-zA-Z]*\s*<function_calls>[\s\S]*?<\/function_calls>\s*\x60{3}/gi, "")
   // Drop complete Anthropic-style tool-call XML blocks.

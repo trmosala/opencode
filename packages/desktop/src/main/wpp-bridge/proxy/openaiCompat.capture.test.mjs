@@ -1856,7 +1856,7 @@ describe("OpenCode 2.2.5 compaction, title, summary, and reasoning handling", ()
     expect(content).toBe("Here is the explanation.")
   })
 
-  test("drops leading whitespace after a complete leading thought", async () => {
+  test("preserves indentation in live prose after a leading thought", async () => {
     const text = "<think>plan</think>\n    indented answer ending spaces."
     const response = fakeResponse()
     await withNoRunLogs(() =>
@@ -1885,8 +1885,39 @@ describe("OpenCode 2.2.5 compaction, title, summary, and reasoning handling", ()
       .split("\n\n")
       .filter((chunk) => chunk.startsWith("data: ") && !chunk.includes("[DONE]"))
       .map((chunk) => JSON.parse(chunk.slice(6)).choices?.[0]?.delta || {})
-    expect(deltas.map((d) => d.content || "").join("")).toBe("indented answer ending spaces.")
+    expect(deltas.map((d) => d.content || "").join("")).toBe("    indented answer ending spaces.")
     expect(deltas.map((d) => d.reasoning_content || "").join("")).toBe("plan")
+  })
+
+  test.each([
+    { raw: "    # Heading", plain: "    # Heading", streamed: "# Heading" },
+    {
+      raw: "<think>plan</think>\n\n    line one\n    line two",
+      plain: "    line one\n    line two",
+      streamed: "    line one\n    line two",
+    },
+  ])("keeps the expected indentation when $raw is too short to stream live", async ({ raw, plain, streamed }) => {
+    for (const stream of [false, true]) {
+      const response = fakeResponse()
+      const bridge = {
+        hasSession: () => false,
+        run: async (_prompt, options) => {
+          for (let seq = 1; seq <= raw.length; seq++) options.onProgress?.({ seq, finalText: raw.slice(0, seq) })
+          if (stream) expect(streamDeltas(response).filter((delta) => delta.content)).toEqual([])
+          return bridgeRun(raw)
+        },
+      }
+      await withNoRunLogs(() =>
+        handleChatCompletions({ headers: {} }, response, { ...body(user("Explain this.")), stream }, { bridge }),
+      )
+      expect(response.statusCode).toBe(200)
+      const content = stream
+        ? streamDeltas(response)
+            .map((delta) => delta.content || "")
+            .join("")
+        : JSON.parse(response.body).choices[0].message.content
+      expect(content).toBe(stream ? streamed : plain)
+    }
   })
 
   test("keeps <think> tags inside code fences as answer text", () => {
@@ -2159,7 +2190,7 @@ describe("OpenCode 2.2.5 compaction, title, summary, and reasoning handling", ()
     { raw: "<think>one</think>\n<thinking>two</thinking>Answer.", content: "Answer.", reasoning: "one\n\ntwo" },
     {
       raw: "  <THINKING>Plan.</THINKING>\n    The answer is Paris, the capital of France.",
-      content: "The answer is Paris, the capital of France.",
+      content: "    The answer is Paris, the capital of France.",
       reasoning: "Plan.",
     },
     {
@@ -2388,7 +2419,7 @@ describe("OpenCode 2.2.5 compaction, title, summary, and reasoning handling", ()
     },
   )
 
-  test("sanitizeCompactionSummary drops thoughts after a tool call and before an unclosed thought", () => {
+  test("sanitizeCompactionSummary removes leading thoughts and keeps later tags", () => {
     const tag = (name, attrs = "") => "<" + name + attrs + ">"
     const close = (name) => "</" + name + ">"
     const calls = [
@@ -2399,15 +2430,21 @@ describe("OpenCode 2.2.5 compaction, title, summary, and reasoning handling", ()
       close("function_calls"),
     ].join("\n")
 
-    expect(sanitizeCompactionSummary(`${calls}\n<think>secret plan</think>\n## Objective\n- Ship the fix`)).toBe(
+    expect(sanitizeCompactionSummary(`<think>secret plan</think>\n${calls}\n## Objective\n- Ship the fix`)).toBe(
       "## Objective\n- Ship the fix",
     )
     expect(
       sanitizeCompactionSummary("<think>secret plan</think>\n## Objective\n- Ship the fix\n<think>trailing note"),
-    ).toBe("## Objective\n- Ship the fix\ntrailing note")
-    expect(sanitizeCompactionSummary("## Objective\n</thinking>- Ship the fix\n<THINKING>Keep this line.")).toBe(
+    ).toBe("## Objective\n- Ship the fix\n<think>trailing note")
+    expect(sanitizeCompactionSummary("<THINKING>## Objective\n- Ship the fix\nKeep this line.")).toBe(
       "## Objective\n- Ship the fix\nKeep this line.",
     )
+  })
+
+  test("sanitizeCompactionSummary keeps literal tags and the headings between them", () => {
+    const summary =
+      "## Objective\nDocument the opening tag `<think>`.\n\n## Next steps\nShip the fix, then document `</think>`."
+    expect(sanitizeCompactionSummary(summary)).toBe(summary)
   })
 })
 
