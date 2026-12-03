@@ -538,7 +538,7 @@ function repairRawWindowsBackslashesInJsonStrings(content, needsRepair = hasRawW
 }
 
 function hasRawWindowsBackslash(value) {
-  return /[A-Za-z]:\\(?!\\)/.test(value)
+  return /(?<![A-Za-z0-9_])[A-Za-z]:\\(?!\\)/.test(value)
 }
 
 function hasLegacyWindowsBackslash(value) {

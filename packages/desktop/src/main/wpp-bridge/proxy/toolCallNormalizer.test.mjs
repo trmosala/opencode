@@ -122,6 +122,19 @@ describe("Windows paths in JSON tool arguments", () => {
     })
   })
 
+  test("preserves newlines after words ending in a colon", () => {
+    const cases = [
+      { filePath: "a.txt", content: "Path:\nC:\\work\nDone." },
+      { filePath: "a.md", content: "Steps:\n1. one\n2. two" },
+      { filePath: "C:\\work\\a.md", content: "Steps:\n1. one\n2. two" },
+    ]
+
+    for (const args of cases) {
+      const response = normalizeAssistantMessage(JSON.stringify({ type: "tool_call", tool: "write", args }))
+      expect(JSON.parse(response.tool_calls[0].function.arguments)).toEqual(args)
+    }
+  })
+
   test("repairs a raw Windows path with single backslashes", () => {
     const response = normalizeAssistantMessage(
       String.raw`{"type":"tool_call","tool":"read","args":{"path":"C:\temp\new.txt"}}`,
