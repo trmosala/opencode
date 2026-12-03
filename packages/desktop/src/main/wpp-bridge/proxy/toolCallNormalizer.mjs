@@ -416,7 +416,7 @@ function parseJsonWithRawWindowsPathRepair(content) {
 }
 
 function repairRawWindowsBackslashesInJsonStrings(content) {
-  if (typeof content !== "string" || !/[A-Za-z]:\\/.test(content)) {
+  if (typeof content !== "string" || !hasRawWindowsBackslash(content)) {
     return content
   }
 
@@ -466,7 +466,7 @@ function repairRawWindowsBackslashesInJsonStrings(content) {
 }
 
 function hasRawWindowsBackslash(value) {
-  return /[A-Za-z]:/.test(value) && /(^|[^\\])\\(?!\\)/.test(value)
+  return /[A-Za-z]:\\(?!\\)/.test(value)
 }
 
 function parseDelegatedAgentJson(content) {

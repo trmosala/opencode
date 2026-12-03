@@ -88,3 +88,22 @@ describe("JSON tool-call batches", () => {
     expect(response.tool_calls.map((call) => call.function)).toEqual([{ name: "write", arguments: '{"filePath":"B"}' }])
   })
 })
+
+describe("Windows paths in JSON tool arguments", () => {
+  test("preserves the newline next to an escaped Windows path", () => {
+    const response = normalizeAssistantMessage(
+      String.raw`{"type":"tool_call","tool":"write","args":{"filePath":"a.txt","content":"C:\\work\nDone."}}`,
+    )
+    expect(JSON.parse(response.tool_calls[0].function.arguments)).toEqual({
+      filePath: "a.txt",
+      content: "C:\\work\nDone.",
+    })
+  })
+
+  test("repairs a raw Windows path with single backslashes", () => {
+    const response = normalizeAssistantMessage(
+      String.raw`{"type":"tool_call","tool":"read","args":{"path":"C:\temp\new.txt"}}`,
+    )
+    expect(JSON.parse(response.tool_calls[0].function.arguments)).toEqual({ path: "C:\\temp\\new.txt" })
+  })
+})
