@@ -1107,16 +1107,20 @@ function hasOpenThinkingTag(text) {
 }
 
 // Separate inline <think>/<thinking> blocks from the answer. Text in a ``` or ~~~ fence or an inline
-// code span stays in the answer, and so does everything from the first tool-call marker on, so a tool
-// argument containing literal tags reaches the tool intact. Fences, code spans and markers inside a
-// thought do not count. Only the line breaks right after a removed block are dropped: live frames and
-// the final response must produce byte-identical answer text because the stream cursor counts both.
-// An unclosed block is reported as `open` and its text is a thought, never answer or tool-call text.
+// code span stays in the answer, and so does each tool call, so a tool argument containing literal
+// tags reaches the tool intact; thought parsing resumes after the call's closing tag or brace. Fences,
+// code spans and markers inside a thought do not count. Only the line breaks right after a removed
+// block are dropped: live frames and the final response must produce byte-identical answer text
+// because the stream cursor counts both.
+// An unclosed block is reported as `open`. One that quotes a tool call stays a thought (`heldThought`)
+// so the call never runs; otherwise the model never closed it and its text is the answer.
 function splitThinking(text) {
   const value = String(text || "")
   const thoughts = []
-  const scan =
-    /^[ \t]{0,3}(`{3,}|~{3,})|(`+)|<(think|thinking)>|<function_calls\b|<invoke\b|\{\s*"type"\s*:\s*"tool_call"/gim
+  // Group 4 is an XML call; a bare `{"type":"tool_call"` match is a JSON call. A <function_calls>
+  // wrapper is plain answer text: each <invoke> inside it is skipped on its own, so thoughts between
+  // invokes are still removed.
+  const scan = /^[ \t]{0,3}(`{3,}|~{3,})|(`+)|<(think|thinking)>|(<invoke\b)|\{\s*"type"\s*:\s*"tool_call"/gim
   const blankLine = /\n[ \t]*\r?\n/
   let content = ""
   let cursor = 0
@@ -1129,7 +1133,15 @@ function splitThinking(text) {
       fence.lastIndex = scan.lastIndex
       const close = fence.exec(value)
       // An unclosed fence runs to the end of the text.
-      if (!close) return { content: content + value.slice(cursor), thoughts, open: false, partial: false, ambiguous }
+      if (!close)
+        return {
+          content: content + value.slice(cursor),
+          thoughts,
+          open: false,
+          heldThought: false,
+          partial: false,
+          ambiguous,
+        }
       scan.lastIndex = close.index + close[0].length
       continue
     }
@@ -1149,25 +1161,67 @@ function splitThinking(text) {
       const close = end.exec(value)
       content += value.slice(cursor, match.index)
       if (!close) {
-        thoughts.push(value.slice(scan.lastIndex))
-        return { content, thoughts, open: true, partial: false, ambiguous }
+        const thought = value.slice(scan.lastIndex)
+        if (!TOOL_CALL_MARKER.test(thought))
+          return { content: content + thought, thoughts, open: true, heldThought: false, partial: false, ambiguous }
+        thoughts.push(thought)
+        return { content, thoughts, open: true, heldThought: true, partial: false, ambiguous }
       }
       thoughts.push(value.slice(scan.lastIndex, close.index))
       cursor = end.lastIndex
       scan.lastIndex = cursor
       continue
     }
-    // A tool-call marker: the rest is the call and its arguments.
-    return { content: content + value.slice(cursor), thoughts, open: false, partial: false, ambiguous }
+    // A tool call stays in the answer byte for byte; resume after it. An unfinished call runs to the end.
+    const callEnd = match[4] ? invokeEnd(value, scan.lastIndex) : jsonObjectEnd(value, match.index)
+    if (callEnd < 0)
+      return {
+        content: content + value.slice(cursor),
+        thoughts,
+        open: false,
+        heldThought: false,
+        partial: false,
+        ambiguous,
+      }
+    scan.lastIndex = callEnd
   }
   const rest = value.slice(cursor)
   return {
     content: content + rest,
     thoughts,
     open: false,
+    heldThought: false,
     partial: /<(?:t(?:h(?:i(?:n(?:k(?:i(?:n(?:g)?)?)?)?)?)?)?)?$/i.test(rest),
     ambiguous,
   }
+}
+
+const TOOL_CALL_MARKER = /<function_calls\b|<invoke\b|\{\s*"type"\s*:\s*"tool_call"/i
+
+// Index just past the call's closing invoke tag, or -1 while it is unfinished.
+function invokeEnd(value, from) {
+  const close = /<\/invoke\s*>/gi
+  close.lastIndex = from
+  return close.exec(value) ? close.lastIndex : -1
+}
+
+// Index just past the brace that closes the JSON object opening at `start`, or -1 while unfinished.
+// Braces inside JSON strings do not count.
+function jsonObjectEnd(value, start) {
+  let depth = 0
+  let inString = false
+  for (let index = start; index < value.length; index++) {
+    const char = value[index]
+    if (inString) {
+      if (char === "\\") index++
+      else if (char === '"') inString = false
+      continue
+    }
+    if (char === '"') inString = true
+    else if (char === "{") depth++
+    else if (char === "}" && --depth === 0) return index + 1
+  }
+  return -1
 }
 
 export function extractReasoningFromMessage(message, wireThinking = "", inlineThoughts = []) {
@@ -1199,9 +1253,9 @@ export function sanitizeCompactionSummary(finalText, toolCallParts = {}) {
   let text = typeof finalText === "string" ? finalText : ""
 
   // Drop inline thinking/reasoning blocks if emitted in text. An unclosed block is kept rather than
-  // discarding the rest of the summary.
+  // discarding the rest of the summary; any tool call it quotes is stripped below.
   const split = splitThinking(text)
-  if (!split.open) text = split.content
+  text = split.heldThought ? split.content + split.thoughts.at(-1) : split.content
   // Drop fenced blocks that wrap tool-call XML (so no empty code fence remains).
   text = text.replace(/\x60{3}[a-zA-Z]*\s*<function_calls>[\s\S]*?<\/function_calls>\s*\x60{3}/gi, "")
   // Drop complete Anthropic-style tool-call XML blocks.

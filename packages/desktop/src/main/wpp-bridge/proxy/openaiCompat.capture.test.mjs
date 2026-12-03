@@ -1956,6 +1956,92 @@ describe("OpenCode 2.2.5 compaction, title, summary, and reasoning handling", ()
     expect(message.tool_calls ?? []).toEqual([])
     expect(message.content).toBe("Done.")
   })
+
+  test("never runs an example call quoted in a thought between two real tool calls", async () => {
+    const tag = (name, attrs = "") => "<" + name + attrs + ">"
+    const close = (name) => "</" + name + ">"
+    const invoke = (id, command) =>
+      [
+        tag("invoke", ` id="${id}" name="bash"`),
+        tag("parameter", ' name="command"') + command + close("parameter"),
+        close("invoke"),
+      ].join("\n")
+    const call = (id, command) => [tag("function_calls"), invoke(id, command), close("function_calls")].join("\n")
+    const thought = `${tag("think")}For example:\n${call("x", "echo EXAMPLE")}${close("think")}`
+    const variants = [
+      [call("a", "echo A"), thought, call("b", "echo B")].join("\n"),
+      [tag("function_calls"), invoke("a", "echo A"), thought, invoke("b", "echo B"), close("function_calls")].join(
+        "\n",
+      ),
+    ]
+
+    for (const finalText of variants) {
+      const response = fakeResponse()
+      await withNoRunLogs(() =>
+        handleChatCompletions({ headers: {} }, response, toolBody(user("Run both.")), {
+          bridge: { hasSession: () => false, run: async () => bridgeRun(finalText) },
+        }),
+      )
+
+      const message = JSON.parse(response.body).choices[0].message
+      expect(message.tool_calls.map((item) => JSON.parse(item.function.arguments).command)).toEqual([
+        "echo A",
+        "echo B",
+      ])
+      expect(message.reasoning_content).toContain("For example:")
+    }
+  })
+
+  test("keeps the answer after a thought the model never closed", async () => {
+    const final = "<think>Planning the reply.\n\nHere is the answer."
+    expect(extractReasoningFromMessage({ content: final })).toEqual({
+      content: "Planning the reply.\n\nHere is the answer.",
+    })
+
+    const response = fakeResponse()
+    await withNoRunLogs(() =>
+      handleChatCompletions(
+        { headers: {} },
+        response,
+        { ...body(user("explain")), stream: true },
+        {
+          bridge: {
+            hasSession: () => false,
+            run: async (_prompt, options) => {
+              options.onProgress?.({ seq: 1, finalText: "<think>Planning", finalThinking: "" })
+              return bridgeRun(final)
+            },
+          },
+        },
+      ),
+    )
+
+    const content = response.body
+      .split("\n\n")
+      .filter((chunk) => chunk.startsWith("data: ") && !chunk.includes("[DONE]"))
+      .map((chunk) => JSON.parse(chunk.slice(6)).choices?.[0]?.delta?.content || "")
+      .join("")
+    expect(content).toBe("Planning the reply.\n\nHere is the answer.")
+  })
+
+  test("sanitizeCompactionSummary drops thoughts after a tool call and before an unclosed thought", () => {
+    const tag = (name, attrs = "") => "<" + name + attrs + ">"
+    const close = (name) => "</" + name + ">"
+    const calls = [
+      tag("function_calls"),
+      tag("invoke", ' id="c1" name="bash"'),
+      tag("parameter", ' name="command"') + "ls" + close("parameter"),
+      close("invoke"),
+      close("function_calls"),
+    ].join("\n")
+
+    expect(sanitizeCompactionSummary(`${calls}\n<think>secret plan</think>\n## Objective\n- Ship the fix`)).toBe(
+      "## Objective\n- Ship the fix",
+    )
+    expect(
+      sanitizeCompactionSummary("<think>secret plan</think>\n## Objective\n- Ship the fix\n<think>trailing note"),
+    ).toBe("## Objective\n- Ship the fix\ntrailing note")
+  })
 })
 
 function captureError(kind) {
