@@ -107,3 +107,63 @@ describe("Windows paths in JSON tool arguments", () => {
     expect(JSON.parse(response.tool_calls[0].function.arguments)).toEqual({ path: "C:\\temp\\new.txt" })
   })
 })
+
+describe("inline tool-call examples", () => {
+  const invoke = '<invoke name="read"><parameter name="filePath">a.md</parameter></invoke>'
+  const typed = '{"type":"tool_call","tool":"read","args":{"path":"a"}}'
+  const delegated = '{"name":"read","filePath":"a.md"}'
+
+  test.each([
+    "To read a file, write `" + invoke + "` in your reply.",
+    "Example: ``<function_calls>" + invoke + "</function_calls>``.",
+    "Example: `" + typed + "`.",
+    "Example: ``[" + delegated + "]``.",
+  ])("keeps the complete example in prose: %s", (raw) => {
+    expect(normalizeAssistantMessage(raw)).toEqual({ content: raw, finish_reason: "stop", tool_calls: undefined })
+  })
+
+  test.each([
+    "`" + invoke + "`",
+    "`" + typed + "`",
+    "Example: `prefix " + invoke + "`.",
+    "Example: `" + invoke + "\n`.",
+    "Example: `" + typed + "``.",
+  ])("preserves existing parsing outside the example rule: %s", (raw) => {
+    expect(normalizeAssistantMessage(raw).tool_calls.map((call) => call.function.name)).toEqual(["read"])
+  })
+
+  test("does not hide a real call when a stray backtick pairs inside an argument", () => {
+    const raw = 'I\'ll fix the ` character. <invoke name="write"><parameter name="content">a`b</parameter></invoke>'
+    expect(normalizeAssistantMessage(raw).tool_calls.map((call) => call.function)).toEqual([
+      { name: "write", arguments: JSON.stringify({ content: "a`b" }) },
+    ])
+  })
+
+  test("preserves backticked JSON inside a real call's argument", () => {
+    const content = "`" + typed + "`"
+    const raw = '<invoke name="write"><parameter name="content">' + content + "</parameter></invoke>"
+    expect(normalizeAssistantMessage(raw).tool_calls.map((call) => call.function)).toEqual([
+      { name: "write", arguments: JSON.stringify({ content }) },
+    ])
+  })
+
+  test("preserves backticked XML inside a real JSON argument", () => {
+    const content = "`<invoke name='read'></invoke>`"
+    const raw = JSON.stringify({ type: "tool_call", tool: "write", args: { content } })
+    expect(normalizeAssistantMessage(raw).tool_calls.map((call) => call.function)).toEqual([
+      { name: "write", arguments: JSON.stringify({ content }) },
+    ])
+  })
+
+  test("ignores a complete inline example after a real call", () => {
+    const raw = invoke + ' Example: `<invoke name="sample"></invoke>`.'
+    expect(normalizeAssistantMessage(raw).tool_calls.map((call) => call.function.name)).toEqual(["read"])
+  })
+
+  test("keeps an example in the prose before a real XML call", () => {
+    const preamble = "Example: `" + invoke + "`. I will write the result."
+    const response = normalizeAssistantMessage(preamble + '\n<invoke name="write"></invoke>')
+    expect(response.content).toBe(preamble)
+    expect(response.tool_calls.map((call) => call.function.name)).toEqual(["write"])
+  })
+})
