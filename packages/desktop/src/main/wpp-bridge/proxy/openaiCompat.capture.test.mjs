@@ -657,6 +657,11 @@ describe("required tool-call recovery", () => {
     expect(shouldRecoverMissingRequiredToolCall(toolBody(...messages), announcement)).toBe(false)
     expect(shouldRecoverMissingRequiredToolCall(gpt, bridgeRun("Review complete.\nCM_TASK_COMPLETE_V1"))).toBe(false)
     expect(shouldRecoverMissingRequiredToolCall(gpt, bridgeRun("<think>I’ll create the report next."))).toBe(false)
+    const encoded = JSON.stringify({
+      type: "final",
+      message: "<think>I’ll create the report next.</think>Review complete.",
+    })
+    expect(shouldRecoverMissingRequiredToolCall(gpt, bridgeRun(encoded))).toBe(false)
   })
 
   test("discards the no-tool answer and replays once with targeted tool recovery", async () => {
@@ -752,6 +757,45 @@ describe("required tool-call recovery", () => {
     expect(response.body).toContain('"name":"bash"')
   })
 
+  test.each([
+    { replay: "I will inspect the document.", suffix: "" },
+    { replay: "I will inspect the document. Here is what I found.", suffix: "Here is what I found." },
+    { replay: "I found a different document.", suffix: "I found a different document." },
+  ])("reconciles the replay preamble $replay against emitted text", async ({ replay, suffix }) => {
+    const emitted = "I will inspect the document. "
+    const response = fakeResponse()
+    let runs = 0
+    const bridge = {
+      hasSession: () => false,
+      run: async (_prompt, options) => {
+        if (++runs === 1) {
+          const finalText = emitted + "I will check its title."
+          options.onProgress({ seq: 1, finalText })
+          expect(
+            streamDeltas(response)
+              .map((delta) => delta.content || "")
+              .join(""),
+          ).toBe(emitted)
+          return bridgeRun(finalText)
+        }
+        return bridgeRun(replay + '\n{"type":"tool_call","tool":"bash","args":{}}')
+      },
+    }
+    const request = { ...toolBody(user("Handle this.")), tool_choice: "required", stream: true }
+    await withNoRunLogs(() => handleChatCompletions({ headers: {} }, response, request, { bridge }))
+    expect(runs).toBe(2)
+    expect(
+      streamDeltas(response)
+        .map((delta) => delta.content || "")
+        .join(""),
+    ).toBe(emitted + suffix)
+    expect(
+      streamDeltas(response)
+        .flatMap((delta) => delta.tool_calls ?? [])
+        .some((call) => call.function.name === "bash"),
+    ).toBe(true)
+  })
+
   test("streams a visible preamble and its tool call in the same assistant turn", async () => {
     const response = fakeResponse()
     const bridge = {
@@ -841,6 +885,40 @@ describe("required tool-call recovery", () => {
 })
 
 describe("incomplete task recovery", () => {
+  test.each(
+    [
+      { thought: "<think>I could not complete the task.</think>Done.", shouldRecover: false },
+      { thought: "<think>I could use a tool.", shouldRecover: true },
+    ].flatMap((scenario) => [false, true].map((stream) => ({ ...scenario, stream }))),
+  )(
+    "checks completion on decoded visible JSON text (recover=$shouldRecover, stream=$stream)",
+    async ({ thought, shouldRecover, stream }) => {
+      const finalText = JSON.stringify({ type: "final", message: thought + "\nCM_TASK_COMPLETE_V1" })
+      const request = { ...toolBody(user("Handle this.")), stream }
+      const response = fakeResponse()
+      let calls = 0
+      const bridge = {
+        hasSession: () => false,
+        run: async (_prompt, options) => {
+          if (++calls !== 1) return bridgeRun("Done.\nCM_TASK_COMPLETE_V1")
+          for (let seq = 1; seq <= finalText.length; seq++)
+            options.onProgress?.({ seq, finalText: finalText.slice(0, seq) })
+          return bridgeRun(finalText)
+        },
+      }
+      expect(shouldRecoverIncompleteTask(request, bridgeRun(finalText))).toBe(shouldRecover)
+      await withNoRunLogs(() => handleChatCompletions({ headers: {} }, response, request, { bridge }))
+      expect(calls).toBe(shouldRecover ? 2 : 1)
+      expect(
+        stream
+          ? streamDeltas(response)
+              .map((delta) => delta.content || "")
+              .join("")
+          : JSON.parse(response.body).choices[0].message.content,
+      ).toBe("Done.")
+    },
+  )
+
   test("continues when an unclosed thought contains the completion marker", async () => {
     const request = toolBody(user("Handle this."))
     const response = fakeResponse()
@@ -2072,18 +2150,51 @@ describe("OpenCode 2.2.5 compaction, title, summary, and reasoning handling", ()
       content: "I will pass the string to the tool",
       calls: [{ name: "sample", args: { value: "<think>X</think>" } }],
     },
-  ])("normalizes $name with and without streaming", async ({ text, content, calls }) => {
+    {
+      name: "a complete write call in a truncated array",
+      text: '[{"type":"tool_call","tool":"write","args":{"filePath":"template.txt","content":"<think>example</think>"}}',
+      content: null,
+      calls: [{ name: "write", args: { filePath: "template.txt", content: "<think>example</think>" } }],
+    },
+    {
+      name: "a final JSON envelope with XML inside reasoning",
+      text: JSON.stringify({
+        type: "final",
+        message: "<think><invoke name='preview'></invoke></think>Done.\nCM_TASK_COMPLETE_V1",
+      }),
+      content: "Done.",
+      calls: [],
+      withTools: true,
+      reasoning: "<invoke name='preview'></invoke>",
+    },
+    {
+      name: "a thought inside braces used as prose",
+      text: 'Here is the data. {"ok":<think>private deliberation</think>true}',
+      content: 'Here is the data. {"ok":true}',
+      liveProse: true,
+      calls: [],
+      reasoning: "private deliberation",
+    },
+    {
+      name: "a delegated JSON array with sentence breaks in a value",
+      text: 'I will inspect the document. [{"name":"sample","value":"First sentence. Second sentence."}]',
+      content: "I will inspect the document.",
+      calls: [{ name: "sample", args: { value: "First sentence. Second sentence." } }],
+    },
+  ])("normalizes $name with and without streaming", async (scenario) => {
+    const { text, content, calls, withTools, reasoning, liveProse } = scenario
     const plain = fakeResponse()
     const streamed = fakeResponse()
-    const request = calls.length
-      ? {
-          ...body(user("Handle this.")),
-          tools: ["sample", "preview", "read"].map((name) => ({
-            type: "function",
-            function: { name, parameters: { type: "object" } },
-          })),
-        }
-      : body(user("Explain this."))
+    const request =
+      calls.length || withTools
+        ? {
+            ...body(user("Handle this.")),
+            tools: ["sample", "preview", "read", "write"].map((name) => ({
+              type: "function",
+              function: { name, parameters: { type: "object" } },
+            })),
+          }
+        : body(user("Explain this."))
     const bridge = {
       hasSession: () => false,
       run: async (_prompt, options) => {
@@ -2092,11 +2203,11 @@ describe("OpenCode 2.2.5 compaction, title, summary, and reasoning handling", ()
             options.onProgress({ seq, finalText: text.slice(0, seq), finalThinking: "Wire thought." })
           }
           expect(streamDeltas(streamed).flatMap((delta) => delta.tool_calls ?? [])).toEqual([])
-          expect(
-            streamDeltas(streamed)
-              .map((delta) => delta.content || "")
-              .join(""),
-          ).toBe("")
+          const live = streamDeltas(streamed)
+            .map((delta) => delta.content || "")
+            .join("")
+          if (liveProse) expect(content).toStartWith(live)
+          else expect(live).toBe("")
         }
         return bridgeRun(text, { finalThinking: "Wire thought. Final step." })
       },
@@ -2108,6 +2219,7 @@ describe("OpenCode 2.2.5 compaction, title, summary, and reasoning handling", ()
 
     const message = JSON.parse(plain.body).choices[0].message
     expect(message.content).toBe(content)
+    if (reasoning) expect(message.reasoning_content).toBe("Wire thought. Final step.\n\n" + reasoning)
     expect(
       (message.tool_calls ?? []).map((call) => ({
         name: call.function.name,

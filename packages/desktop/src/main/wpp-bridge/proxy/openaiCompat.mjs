@@ -19,6 +19,8 @@ import {
   INVOKE_PATTERN,
   isJsonToolCall,
   jsonCandidateEnd,
+  jsonToolPreamble,
+  parseJsonFinalAnswer,
   stripToolCallMarkup,
 } from "./toolCallNormalizer.mjs"
 import { StreamGate } from "./streamGate.mjs"
@@ -307,7 +309,7 @@ export async function handleChatCompletions(request, response, body, { bridge = 
                 }
               }
               if (typeof frame.finalText !== "string" || !frame.finalText) return
-              const live = splitThinking(frame.finalText)
+              const live = splitThinking(frame.finalText, { preserveFinalEnvelope: true })
               const content = live.content.slice(0, live.liveEnd).trimEnd()
               if (!content) return
               const { delta } = streamSession.update(content)
@@ -520,7 +522,7 @@ export async function handleChatCompletions(request, response, body, { bridge = 
     const finalText = o1CodeRun.response.finalText
     const finalThinking = o1CodeRun.response.finalThinking || ""
     // Split inline thoughts out first so tool-call parsing never reads a tool call quoted in a thought.
-    const answer = splitThinking(finalText)
+    const answer = splitThinking(finalText, { preserveFinalEnvelope: true })
     // Compaction summaries must be returned as clean content (no tool_calls) so OpenCode
     // renders them as an invisible summary instead of a visible assistant/tool-calling turn.
     const rawNormalized = isCompaction
@@ -727,10 +729,15 @@ function explicitlyRequiresToolUse(body) {
 function alternateAssistantTexts(run) {
   const value = run?.response?.alternateAssistantTexts || run?.alternateAssistantTexts || []
   const list = Array.isArray(value) ? value : value && typeof value === "object" ? Object.values(value) : []
-  return list.map((text) => (typeof text === "string" ? splitThinking(text).content : text))
+  return list.map((text) =>
+    typeof text === "string" ? splitThinking(text, { preserveFinalEnvelope: true }).content : text,
+  )
 }
 
-function chooseBridgeAnswer(run, answer = splitThinking(run?.response?.finalText || run?.finalText || "")) {
+function chooseBridgeAnswer(
+  run,
+  answer = splitThinking(run?.response?.finalText || run?.finalText || "", { preserveFinalEnvelope: true }),
+) {
   const toolCallParts = run?.response?.toolCallParts || run?.toolCallParts || {}
   return chooseAssistantResponse(answer.content, toolCallParts, alternateAssistantTexts(run))
 }
@@ -746,7 +753,7 @@ export function shouldRecoverMissingRequiredToolCall(body, run, { isCompaction =
   if (normalized?.tool_calls?.length) return false
   if (!activeTurnHasToolProgress(body)) return true
   if (!commentaryPhaseEnabled(body)) return false
-  return hasExplicitIncompleteTaskClaim(normalized?.content, { forwardLooking: true })
+  return hasExplicitIncompleteTaskClaim(splitThinking(normalized?.content).content, { forwardLooking: true })
 }
 
 function requiredToolNotCalledError() {
@@ -761,7 +768,7 @@ export function shouldRecoverIncompleteTask(body, run, { isCompaction = false } 
   if (isCompaction || !Array.isArray(body?.tools) || body.tools.length === 0) return false
   const normalized = chooseBridgeAnswer(run)
   if (normalized?.tool_calls?.length) return false
-  const content = normalized?.content || ""
+  const content = splitThinking(normalized?.content).content
   return (
     !hasTaskCompleteMarker(content) ||
     hasExplicitIncompleteTaskClaim(content, { forwardLooking: commentaryPhaseEnabled(body) })
@@ -871,32 +878,32 @@ export async function loginRequiredFailure(bridge, failure) {
   return error
 }
 
-// Wrap a StreamGate with the small amount of session state the SSE handler needs: a `streamed`
-// flag (did we ever emit a live prose delta?) and the trailing diff at finalize (the authoritative
-// content past what we've already sent). The gate itself owns the prose-vs-tool-call decision, the
-// incremental slicing, and the emitted-char cursor.
+// Retain the emitted prose so a recovery response can reconcile a repeated preamble by content.
 function createStreamSession({ sentenceQuarantine = false } = {}) {
   const gate = new StreamGate({ sentenceQuarantine })
-  let streamed = false
+  let emitted = ""
 
   return {
     // Feed the latest cumulative text-so-far; returns the incremental prose delta to emit (empty
     // while undecided/suppressed). Records that we've streamed once any delta is produced.
     update(cumulativeText) {
       const result = gate.update(cumulativeText)
-      if (result.delta) {
-        streamed = true
-      }
+      emitted += result.delta
       return result
     },
     // True once at least one live prose delta has been written to the client.
     hasStreamed() {
-      return streamed
+      return emitted.length > 0
     },
     // Given the authoritative normalized content, return the part not yet emitted live — the
     // trailing diff to flush at finalize. The emitted-char cursor stays inside the gate.
     trailingDiff(finalContent) {
       return gate.trailingDiff(finalContent)
+    },
+    // A repeated preamble may omit the separator already emitted after it.
+    replayDiff(content) {
+      if (content === emitted.trimEnd()) return ""
+      return content.startsWith(emitted) ? content.slice(emitted.length) : content
     },
     get state() {
       return gate.state
@@ -935,14 +942,15 @@ function finalizeStreamedCompletion(
     }
   }
 
-  if (!recoveryReplay && streamSession.hasStreamed()) {
+  if (recoveryReplay) {
+    writeContentBody(response, streamBase, streamSession.replayDiff(content))
+  } else if (streamSession.hasStreamed()) {
     // Emit the authoritative content past what we've already streamed live.
     const trailing = streamSession.trailingDiff(content)
     if (trailing) {
       writeContentDelta(response, streamBase, trailing)
     }
   } else {
-    // Recovery starts a new cumulative response, so flush it in full.
     writeContentBody(response, streamBase, content)
   }
   writeToolCallChunks(response, streamBase, tool_calls)
@@ -1089,11 +1097,11 @@ export function isSummaryRequest(body) {
 // code spans and markers inside a thought do not count. Only the line breaks right after a removed
 // block are dropped: live frames and the final response must produce byte-identical answer text
 // because the stream cursor counts both.
-function splitThinking(text) {
+function splitThinking(text, { preserveFinalEnvelope = false } = {}) {
   const value = String(text || "")
   const thoughts = []
   // Skip each invoke individually so thoughts between invokes in one wrapper are still removed.
-  const scan = /^[ \t]{0,3}(`{3,}|~{3,})|(`+)|<(think|thinking)>|(<invoke\b)|(<function_calls\b)|[[{]/gim
+  const scan = /^[ \t]{0,3}(`{3,}|~{3,})|(`+)|<(think|thinking)>|(<invoke\b)|(<function_calls\b)|\{/gim
   const invoke = new RegExp(INVOKE_PATTERN, "iy")
   const blankLine = /\n[ \t]*\r?\n/
   let content = ""
@@ -1151,21 +1159,33 @@ function splitThinking(text) {
     if (match.index < jsonEnd) continue
     const end = jsonCandidateEnd(value, match.index)
     if (end === undefined) continue
-    if (end < 0) {
-      // Keep scanning for thoughts in the tail without probing its nested braces again.
-      jsonEnd = value.length
-      liveEnd = Math.min(liveEnd, position)
+    // Arrays are containers. Their complete child objects can be calls even without a closing bracket.
+    jsonEnd = end < 0 ? value.length : end
+    const candidate = end < 0 ? "" : value.slice(match.index, end)
+    if (end < 0 || isJsonToolCall(candidate)) {
+      liveEnd = Math.min(liveEnd, jsonToolPreamble(content + value.slice(cursor, match.index)).length)
+      if (end >= 0) scan.lastIndex = end
       continue
     }
-    if (isJsonToolCall(value.slice(match.index, end))) liveEnd = Math.min(liveEnd, position)
-    scan.lastIndex = end
+    // The normalizer decodes a final envelope before its message is split for reasoning.
+    if (
+      preserveFinalEnvelope &&
+      !content.trim() &&
+      !value.slice(cursor, match.index).trim() &&
+      !value.slice(end).trim() &&
+      parseJsonFinalAnswer(candidate) !== undefined
+    ) {
+      liveEnd = 0
+      scan.lastIndex = end
+    }
   }
   const rest = value.slice(cursor)
-  // A trailing partial tag may become a thought or call in the next cumulative frame.
-  const tail = match ? null : rest.match(/<[a-z_]*$/i)
+  // A trailing partial tag or array opener may become a thought or call in the next frame.
+  const tail = match ? null : rest.match(/(?:<[a-z_]*|\[\s*)$/i)
   if (
     tail &&
-    ["<think>", "<thinking>", "<invoke", "<function_calls"].some((tag) => tag.startsWith(tail[0].toLowerCase()))
+    (tail[0].startsWith("[") ||
+      ["<think>", "<thinking>", "<invoke", "<function_calls"].some((tag) => tag.startsWith(tail[0].toLowerCase())))
   ) {
     liveEnd = Math.min(liveEnd, content.length + tail.index)
   }

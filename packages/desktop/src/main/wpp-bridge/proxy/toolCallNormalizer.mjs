@@ -50,16 +50,16 @@ export function normalizeFromToolCallParts(toolCallParts) {
 
 export function normalizeAssistantMessage(content) {
   const unwrappedContent = unwrapSingleCodeFence(content)
+  const final = parseJsonFinalAnswer(unwrappedContent)
+  if (final !== undefined) {
+    return { content: final, tool_calls: undefined, finish_reason: "stop" }
+  }
+
   const jsonSpans = jsonToolCallSpans(unwrappedContent)
   const fences = unwrappedContent === content ? codeFencedSpans(content, jsonSpans) : []
   const extractionContent = removeSpans(unwrappedContent, fences)
   const firstJsonCall = jsonSpans.find((span) => !spanAt(fences, span.start))
-  const jsonPreamble = firstJsonCall
-    ? unwrappedContent
-        .slice(0, firstJsonCall.start)
-        .replace(/\[\s*$/, "")
-        .trimEnd() || null
-    : null
+  const jsonPreamble = firstJsonCall ? jsonToolPreamble(unwrappedContent.slice(0, firstJsonCall.start)) || null : null
 
   // A real XML tool call is emitted bare (the system prompt forbids fencing it), so parse it from
   // the RAW text starting at the first UNFENCED <function_calls>/<invoke>. This keeps code fences
@@ -150,14 +150,6 @@ export function normalizeAssistantMessage(content) {
   if (!parsed) {
     return {
       content,
-      tool_calls: undefined,
-      finish_reason: "stop",
-    }
-  }
-
-  if (parsed.type === "final") {
-    return {
-      content: parsed.message || "",
       tool_calls: undefined,
       finish_reason: "stop",
     }
@@ -409,7 +401,18 @@ function isTypedToolCall(value) {
 }
 
 function delegatedAgentName(value) {
-  return value?.type !== "tool_call" && typeof value?.name === "string" ? value.name.trim() : ""
+  return value?.type !== "tool_call" && value?.type !== "final" && typeof value?.name === "string"
+    ? value.name.trim()
+    : ""
+}
+
+export function parseJsonFinalAnswer(content) {
+  const parsed = parseStrictJson(content)
+  return parsed?.type === "final" ? parsed.message || "" : undefined
+}
+
+export function jsonToolPreamble(prefix) {
+  return prefix.replace(/\[\s*$/, "").trimEnd()
 }
 
 export function isJsonToolCall(content) {
@@ -422,14 +425,12 @@ export function isJsonToolCall(content) {
   }
 }
 
-// Return undefined for a prose delimiter and -1 for an unfinished JSON value.
+// Return undefined for a prose brace and -1 for an unfinished object.
 export function jsonCandidateEnd(content, start) {
-  const open = content[start]
-  const prefix = open === "[" ? /\s*(?:\{|$)/y : /\s*(?:"|\}|$)/y
+  const prefix = /\s*(?:"|\}|$)/y
   prefix.lastIndex = start + 1
   if (!prefix.test(content)) return undefined
 
-  const close = open === "[" ? "]" : "}"
   let depth = 1
   let inString = false
   for (let index = start + 1; index < content.length; index++) {
@@ -440,8 +441,8 @@ export function jsonCandidateEnd(content, start) {
       continue
     }
     if (char === '"') inString = true
-    else if (char === open) depth++
-    else if (char === close && --depth === 0) return index + 1
+    else if (char === "{") depth++
+    else if (char === "}" && --depth === 0) return index + 1
   }
   return -1
 }
