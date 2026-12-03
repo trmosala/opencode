@@ -18,6 +18,8 @@
 // This module is intentionally free of any I/O, OpenAI-shape, or extension concerns so it can be
 // unit-tested in isolation and reused on either side of the bridge.
 
+import { CM_TASK_COMPLETE_PROTOCOL } from "./protocol.mjs"
+
 // Decide prose-vs-tool-call once this many non-whitespace characters have accumulated (or at
 // finalize). This is the only added latency on a prose turn: the first ~24 non-whitespace chars
 // are buffered before prose starts flowing. Large enough to contain a leading "<function_calls>"
@@ -95,7 +97,10 @@ export class StreamGate {
     // Otherwise stop short of a trailing fragment that could be the start of a marker split across
     // frames (e.g. cumulative ending in "{\"ty" or "<inv"), so we never stream a partial marker.
     const proseEnd =
-      markerIndex >= 0 ? markerIndex : this.cumulative.length - trailingMarkerPrefixLength(this.cumulative)
+      markerIndex >= 0
+        ? markerIndex
+        : this.cumulative.length -
+          Math.max(trailingMarkerPrefixLength(this.cumulative), trailingTaskCompleteLength(this.cumulative))
     let emitEnd = proseEnd
 
     // Tool-bearing turns need one reversible sentence so a terminal no-tool answer can be discarded
@@ -105,8 +110,8 @@ export class StreamGate {
       emitEnd = sentenceReleaseEnd(this.cumulative, emitEnd)
     }
 
-    // XML normalization trims the separator before the call. Keep it buffered while the
-    // next characters are still unknown, or omit it once an XML call starts.
+    // Final normalization trims whitespace before XML calls and terminal completion markers.
+    // Keep that separator buffered while the next characters are still unknown.
     if (emitEnd === proseEnd && (markerIndex < 0 || this.cumulative[markerIndex] === "<")) {
       while (emitEnd > this.#emittedLength && /\s/.test(this.cumulative[emitEnd - 1])) emitEnd -= 1
     }
@@ -176,6 +181,17 @@ function trailingMarkerPrefixLength(text) {
   }
 
   return longest
+}
+
+function trailingTaskCompleteLength(text) {
+  const marker = CM_TASK_COMPLETE_PROTOCOL
+  const trimmed = text.trimEnd()
+  if (trimmed.endsWith(marker)) return text.length - trimmed.length + marker.length
+
+  for (let length = Math.min(marker.length - 1, text.length); length > 0; length -= 1) {
+    if (text.endsWith(marker.slice(0, length))) return length
+  }
+  return 0
 }
 
 // True when the LEADING non-whitespace content looks like the start of a tool call. Mirrors the

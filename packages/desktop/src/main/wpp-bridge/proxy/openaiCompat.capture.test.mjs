@@ -3,6 +3,7 @@ import { mkdtemp, readdir, rm } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { MODEL_PROFILES } from "./modelProfiles.mjs"
+import { CM_TASK_COMPLETE_PROTOCOL } from "./protocol.mjs"
 import { writeChatCompletionBody } from "./streamAdapter.mjs"
 import { StreamGate } from "./streamGate.mjs"
 import { chooseAssistantResponse } from "./toolCallNormalizer.mjs"
@@ -1989,6 +1990,39 @@ describe("OpenCode 2.2.5 compaction, title, summary, and reasoning handling", ()
     const tool_calls = [{ id: "read", type: "function", function: { name: "read", arguments: ' \t{"path": "A"}\n' } }]
     writeChatCompletionBody(response, { ...options, tool_calls, finishReason: "tool_calls" })
     expect(streamedToolCalls(response)).toEqual(tool_calls)
+  })
+
+  test.each([
+    { suffix: "\n" + CM_TASK_COMPLETE_PROTOCOL, display: "" },
+    { suffix: "\r\n" + CM_TASK_COMPLETE_PROTOCOL + " \n\t", display: "" },
+    {
+      suffix: "\n" + CM_TASK_COMPLETE_PROTOCOL + " is the completion marker.",
+      display: "\n" + CM_TASK_COMPLETE_PROTOCOL + " is the completion marker.",
+    },
+    { suffix: "\nCM_TASK", display: "\nCM_TASK" },
+  ])("matches buffered and live completion-marker handling for $suffix", async ({ suffix, display }) => {
+    const prose = "I will inspect the document. I will check its title."
+    const raw = prose + suffix
+    const request = body(user("Inspect the document."))
+
+    for (const frames of [[], [raw.length], Array.from({ length: raw.length }, (_, index) => index + 1)]) {
+      const stream = frames.length > 0
+      const response = fakeResponse()
+      const bridge = {
+        hasSession: () => false,
+        run: async (_prompt, options) => {
+          for (const seq of frames) options.onProgress({ seq, finalText: raw.slice(0, seq) })
+          return bridgeRun(raw)
+        },
+      }
+      await withNoRunLogs(() => handleChatCompletions({ headers: {} }, response, { ...request, stream }, { bridge }))
+      const content = stream
+        ? streamDeltas(response)
+            .map((delta) => delta.content || "")
+            .join("")
+        : JSON.parse(response.body).choices[0].message.content
+      expect(content).toBe(prose + display)
+    }
   })
 
   test("keeps <think> tags inside code fences as answer text", () => {

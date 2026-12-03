@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test"
+import { CM_TASK_COMPLETE_PROTOCOL } from "./protocol.mjs"
 import { StreamGate } from "./streamGate.mjs"
 
 describe("StreamGate sentence quarantine", () => {
@@ -20,4 +21,14 @@ describe("StreamGate sentence quarantine", () => {
     expect(gate.update(text).delta).toBe("I will inspect the tree.")
     expect(gate.state).toBe("suppressed")
   })
+})
+
+test("holds a possible terminal marker until later prose proves it belongs to the answer", () => {
+  const gate = new StreamGate()
+  const prose = "Here is a sufficiently long streamed answer."
+  expect(gate.update(prose + "\r").delta).toBe(prose)
+  expect(gate.update(prose + "\r\nCM_TASK").delta).toBe("")
+  const markerLine = "\r\n" + CM_TASK_COMPLETE_PROTOCOL + " "
+  expect(gate.update(prose + markerLine).delta).toBe("")
+  expect(gate.update(prose + markerLine + "is documented here.").delta).toBe(markerLine + "is documented here.")
 })
