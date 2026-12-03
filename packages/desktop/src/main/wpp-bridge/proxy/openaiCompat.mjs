@@ -590,7 +590,6 @@ export async function handleChatCompletions(request, response, body, { bridge = 
           finishReason,
           usage,
           recoveryReplay: toolRecoveryCount > 0 || completionRecoveryCount > 0,
-          preserveIndentation: normalized.content !== rawNormalized.content,
           includeUsage: shouldIncludeStreamUsage(body),
         })
         return
@@ -908,7 +907,6 @@ function finalizeStreamedCompletion(
     finishReason,
     usage,
     recoveryReplay = false,
-    preserveIndentation = false,
     includeUsage,
   },
 ) {
@@ -924,12 +922,6 @@ function finalizeStreamedCompletion(
     } else if (retryReasoningPending && !streamedReasoning.startsWith(reasoning)) {
       writeReasoningDelta(response, streamBase, `\n\n${reasoning}`)
     }
-  }
-
-  // The whole-body writer drops leading whitespace. Emit it first for an answer stripped of thoughts.
-  if (preserveIndentation && (tool_calls?.length || recoveryReplay || !streamSession.hasStreamed())) {
-    const indentation = /^\s+(?=\S)/.exec(content)?.[0]
-    if (indentation) writeContentDelta(response, streamBase, indentation)
   }
 
   if (Array.isArray(tool_calls) && tool_calls.length > 0) {

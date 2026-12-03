@@ -3,6 +3,7 @@ import { mkdtemp, readdir, rm } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { MODEL_PROFILES } from "./modelProfiles.mjs"
+import { writeChatCompletionBody } from "./streamAdapter.mjs"
 import { StreamGate } from "./streamGate.mjs"
 import { chooseAssistantResponse } from "./toolCallNormalizer.mjs"
 
@@ -1940,19 +1941,20 @@ describe("OpenCode 2.2.5 compaction, title, summary, and reasoning handling", ()
   })
 
   test.each([
-    { raw: "    # Heading", plain: "    # Heading", streamed: "# Heading" },
+    { raw: "    # Heading", plain: "    # Heading" },
+    { raw: "<think>plan</think>\n    # Heading", plain: "    # Heading" },
     {
       raw: "<think>plan</think>\n\n    line one\n    line two",
       plain: "    line one\n    line two",
-      streamed: "    line one\n    line two",
     },
-  ])("keeps the expected indentation when $raw is too short to stream live", async ({ raw, plain, streamed }) => {
-    for (const stream of [false, true]) {
+  ])("keeps indentation when $raw is too short to stream live", async ({ raw, plain }) => {
+    for (const frames of [[], [raw.length], Array.from({ length: raw.length }, (_, index) => index + 1)]) {
+      const stream = frames.length > 0
       const response = fakeResponse()
       const bridge = {
         hasSession: () => false,
         run: async (_prompt, options) => {
-          for (let seq = 1; seq <= raw.length; seq++) options.onProgress?.({ seq, finalText: raw.slice(0, seq) })
+          for (const seq of frames) options.onProgress({ seq, finalText: raw.slice(0, seq) })
           if (stream) expect(streamDeltas(response).filter((delta) => delta.content)).toEqual([])
           return bridgeRun(raw)
         },
@@ -1966,8 +1968,27 @@ describe("OpenCode 2.2.5 compaction, title, summary, and reasoning handling", ()
             .map((delta) => delta.content || "")
             .join("")
         : JSON.parse(response.body).choices[0].message.content
-      expect(content).toBe(stream ? streamed : plain)
+      expect(content).toBe(plain)
     }
+  })
+
+  test("keeps whitespace in whole-body SSE content, reasoning and tool arguments", () => {
+    const options = { id: "test", model: "test", created: 0, finishReason: "stop" }
+
+    for (const content of [" \t\n", "    # Heading"]) {
+      const response = fakeResponse()
+      writeChatCompletionBody(response, { ...options, content, reasoning_content: "\tPlan the work." })
+      const deltas = streamDeltas(response)
+      expect(deltas.map((delta) => delta.content).filter(Boolean)).toEqual(
+        content.trim() ? ["    # ", "Heading"] : [content],
+      )
+      expect(deltas.map((delta) => delta.reasoning_content || "").join("")).toBe("\tPlan the work.")
+    }
+
+    const response = fakeResponse()
+    const tool_calls = [{ id: "read", type: "function", function: { name: "read", arguments: ' \t{"path": "A"}\n' } }]
+    writeChatCompletionBody(response, { ...options, tool_calls, finishReason: "tool_calls" })
+    expect(streamedToolCalls(response)).toEqual(tool_calls)
   })
 
   test("keeps <think> tags inside code fences as answer text", () => {

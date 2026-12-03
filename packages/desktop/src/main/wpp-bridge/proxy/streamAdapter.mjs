@@ -230,7 +230,7 @@ export async function writeChatCompletionStream(response, options) {
 }
 
 function splitForStreaming(text) {
-  const matches = text.match(/\S+\s*/g)
+  const matches = text.match(/^\s*\S+\s*|\S+\s*/g)
   return matches || (text ? [text] : [])
 }
 
