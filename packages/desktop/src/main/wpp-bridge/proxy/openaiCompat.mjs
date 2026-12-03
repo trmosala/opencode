@@ -14,7 +14,7 @@ import {
   threadContextUsage,
 } from "./sessionThreads.mjs"
 import { extensionBridge } from "./extensionBridge.mjs"
-import { chooseAssistantResponse } from "./toolCallNormalizer.mjs"
+import { chooseAssistantResponse, INVOKE_PATTERN, isJsonToolCallObject } from "./toolCallNormalizer.mjs"
 import { StreamGate } from "./streamGate.mjs"
 import {
   createChatCompletionResponse,
@@ -300,16 +300,13 @@ export async function handleChatCompletions(request, response, body, { bridge = 
                   writeReasoningDelta(response, streamBase, `\n\n${frame.finalThinking}`)
                 }
               }
-              if (typeof frame.finalText === "string" && frame.finalText && !hasOpenThinkingTag(frame.finalText)) {
-                const cleanLiveText = splitThinking(frame.finalText).content
-                if (cleanLiveText) {
-                  const { delta } = streamSession.update(cleanLiveText)
-                  if (delta) {
-                    attempt.streamed = true
-                    writeContentDelta(response, streamBase, delta)
-                  }
-                }
-              }
+              if (typeof frame.finalText !== "string" || !frame.finalText) return
+              const live = splitThinking(frame.finalText)
+              if (live.holdLiveText || !live.content) return
+              const { delta } = streamSession.update(live.content)
+              if (!delta) return
+              attempt.streamed = true
+              writeContentDelta(response, streamBase, delta)
             }
           : undefined,
     })
@@ -515,20 +512,17 @@ export async function handleChatCompletions(request, response, body, { bridge = 
     }
     const finalText = o1CodeRun.response.finalText
     const finalThinking = o1CodeRun.response.finalThinking || ""
-    const toolCallParts = o1CodeRun.response.toolCallParts
     // Split inline thoughts out first so tool-call parsing never reads a tool call quoted in a thought.
     const answer = splitThinking(finalText)
     // Compaction summaries must be returned as clean content (no tool_calls) so OpenCode
     // renders them as an invisible summary instead of a visible assistant/tool-calling turn.
     const rawNormalized = isCompaction
       ? {
-          content: sanitizeCompactionSummary(finalText, toolCallParts),
+          content: sanitizeCompactionSummary(finalText),
           tool_calls: undefined,
           finish_reason: "stop",
         }
-      : stripTaskCompleteMarker(
-          chooseAssistantResponse(answer.content, toolCallParts, alternateAssistantTexts(o1CodeRun)),
-        )
+      : stripTaskCompleteMarker(chooseBridgeAnswer(o1CodeRun, answer))
     const normalized = isCompaction
       ? rawNormalized
       : extractReasoningFromMessage(rawNormalized, finalThinking, answer.thoughts)
@@ -727,6 +721,14 @@ function alternateAssistantTexts(run) {
   return list.map((text) => (typeof text === "string" ? splitThinking(text).content : text))
 }
 
+function chooseBridgeAnswer(run, answer = splitThinking(run?.response?.finalText || run?.finalText || "")) {
+  const toolCallParts = run?.response?.toolCallParts || run?.toolCallParts || {}
+  const normalized = chooseAssistantResponse(answer.content, toolCallParts, alternateAssistantTexts(run))
+  // Recovered text can be displayed only after all tool-call sources have been checked.
+  if (answer.recovered === undefined || normalized?.tool_calls?.length) return normalized
+  return { ...normalized, content: (normalized?.content ?? "") + answer.recovered }
+}
+
 // A required first tool-routing step is a protocol invariant, not a prose-classification problem.
 // Recover any terminal no-tool answer once regardless of its wording. Once this active user turn
 // already contains tool progress, a prose-only response is allowed to be the final findings answer.
@@ -734,13 +736,7 @@ export function shouldRecoverMissingRequiredToolCall(body, run, { isCompaction =
   if (isCompaction || !Array.isArray(body?.tools) || body.tools.length === 0) return false
   if (!explicitlyRequiresToolUse(body)) return false
 
-  const finalText = run?.response?.finalText || run?.finalText || ""
-  const toolCallParts = run?.response?.toolCallParts || run?.toolCallParts || {}
-  const normalized = chooseAssistantResponse(
-    splitThinking(finalText).content,
-    toolCallParts,
-    alternateAssistantTexts(run),
-  )
+  const normalized = chooseBridgeAnswer(run)
   if (normalized?.tool_calls?.length) return false
   if (!activeTurnHasToolProgress(body)) return true
   if (!commentaryPhaseEnabled(body)) return false
@@ -757,13 +753,7 @@ function requiredToolNotCalledError() {
 
 export function shouldRecoverIncompleteTask(body, run, { isCompaction = false } = {}) {
   if (isCompaction || !Array.isArray(body?.tools) || body.tools.length === 0) return false
-  const finalText = run?.response?.finalText || run?.finalText || ""
-  const toolCallParts = run?.response?.toolCallParts || run?.toolCallParts || {}
-  const normalized = chooseAssistantResponse(
-    splitThinking(finalText).content,
-    toolCallParts,
-    alternateAssistantTexts(run),
-  )
+  const normalized = chooseBridgeAnswer(run)
   if (normalized?.tool_calls?.length) return false
   const content = normalized?.content || ""
   return (
@@ -909,11 +899,7 @@ function createStreamSession({ sentenceQuarantine = false } = {}) {
 }
 
 // Close out a streamed completion using the authoritative normalized result. Three shapes:
-//  1. tool_calls → the gate suppressed all live prose; emit structured tool-call chunks.
-//  2. prose already streamed live → emit only the trailing diff (normalized content past what we
-//     already sent), so the client isn't sent duplicate text.
-//  3. nothing streamed yet (short/undecided prose, or a leading-brace turn the normalizer decided
-//     was content after all) → emit the whole content body.
+// Flush the rest of the authoritative answer before emitting any structured tool calls.
 // Always terminates the stream via finishChatCompletion. The caller must unsubscribe from progress
 // BEFORE calling this so a late frame can't interleave a delta after finish_reason.
 function finalizeStreamedCompletion(
@@ -944,24 +930,17 @@ function finalizeStreamedCompletion(
     }
   }
 
-  if (Array.isArray(tool_calls) && tool_calls.length > 0) {
-    if (content) {
-      writeContentBody(response, streamBase, content)
-    }
-    writeToolCallChunks(response, streamBase, tool_calls)
-  } else if (recoveryReplay) {
-    // The recovery response is a new cumulative text origin. Append it in full after any benign
-    // commentary already emitted from the discarded answer instead of diffing unrelated strings.
-    writeContentBody(response, streamBase, content)
-  } else if (streamSession.hasStreamed()) {
+  if (!recoveryReplay && streamSession.hasStreamed()) {
     // Emit the authoritative content past what we've already streamed live.
     const trailing = streamSession.trailingDiff(content)
     if (trailing) {
       writeContentDelta(response, streamBase, trailing)
     }
   } else {
+    // Recovery starts a new cumulative response, so flush it in full.
     writeContentBody(response, streamBase, content)
   }
+  writeToolCallChunks(response, streamBase, tool_calls)
 
   finishChatCompletion(response, streamBase, {
     finishReason,
@@ -1099,33 +1078,24 @@ export function isSummaryRequest(body) {
   )
 }
 
-// Live frames wait while a thought is unclosed, may still open (a trailing "<thi"), or may still turn
-// out to be code (it follows a backtick that a later frame can close into a code span).
-function hasOpenThinkingTag(text) {
-  const split = splitThinking(text)
-  return split.open || split.partial || split.ambiguous
-}
-
 // Separate inline <think>/<thinking> blocks from the answer. Text in a ``` or ~~~ fence or an inline
 // code span stays in the answer, and so does each tool call, so a tool argument containing literal
 // tags reaches the tool intact; thought parsing resumes after the call's closing tag or brace. Fences,
 // code spans and markers inside a thought do not count. Only the line breaks right after a removed
 // block are dropped: live frames and the final response must produce byte-identical answer text
 // because the stream cursor counts both.
-// An unclosed block is reported as `open`. One that quotes a tool call stays a thought (`heldThought`)
-// so the call never runs; otherwise the model never closed it and its text is the answer.
 function splitThinking(text) {
   const value = String(text || "")
   const thoughts = []
-  // Group 4 is an XML call; a bare `{"type":"tool_call"` match is a JSON call. A <function_calls>
-  // wrapper is plain answer text: each <invoke> inside it is skipped on its own, so thoughts between
-  // invokes are still removed.
-  const scan = /^[ \t]{0,3}(`{3,}|~{3,})|(`+)|<(think|thinking)>|(<invoke\b)|\{\s*"type"\s*:\s*"tool_call"/gim
+  // Skip each invoke individually so thoughts between invokes in one wrapper are still removed.
+  const scan = /^[ \t]{0,3}(`{3,}|~{3,})|(`+)|<(think|thinking)>|(<invoke\b)|\{/gim
+  const invoke = new RegExp(INVOKE_PATTERN, "iy")
   const blankLine = /\n[ \t]*\r?\n/
   let content = ""
+  let recovered
   let cursor = 0
   let looseTick = -1
-  let ambiguous = false
+  let holdLiveText = false
   let match
   while ((match = scan.exec(value)) !== null) {
     if (match[1]) {
@@ -1133,15 +1103,7 @@ function splitThinking(text) {
       fence.lastIndex = scan.lastIndex
       const close = fence.exec(value)
       // An unclosed fence runs to the end of the text.
-      if (!close)
-        return {
-          content: content + value.slice(cursor),
-          thoughts,
-          open: false,
-          heldThought: false,
-          partial: false,
-          ambiguous,
-        }
+      if (!close) break
       scan.lastIndex = close.index + close[0].length
       continue
     }
@@ -1155,54 +1117,47 @@ function splitThinking(text) {
       continue
     }
     if (match[3]) {
-      if (looseTick >= 0 && !blankLine.test(value.slice(looseTick, match.index))) ambiguous = true
+      if (looseTick >= 0 && !blankLine.test(value.slice(looseTick, match.index))) holdLiveText = true
       const end = new RegExp(`</${match[3]}>[ \\t]*(?:\\r?\\n)*`, "gi")
       end.lastIndex = scan.lastIndex
       const close = end.exec(value)
       content += value.slice(cursor, match.index)
       if (!close) {
-        const thought = value.slice(scan.lastIndex)
-        if (!TOOL_CALL_MARKER.test(thought))
-          return { content: content + thought, thoughts, open: true, heldThought: false, partial: false, ambiguous }
-        thoughts.push(thought)
-        return { content, thoughts, open: true, heldThought: true, partial: false, ambiguous }
+        recovered = value.slice(scan.lastIndex)
+        cursor = value.length
+        holdLiveText = true
+        break
       }
       thoughts.push(value.slice(scan.lastIndex, close.index))
       cursor = end.lastIndex
       scan.lastIndex = cursor
       continue
     }
-    // A tool call stays in the answer byte for byte; resume after it. An unfinished call runs to the end.
-    const callEnd = match[4] ? invokeEnd(value, scan.lastIndex) : jsonObjectEnd(value, match.index)
-    if (callEnd < 0)
-      return {
-        content: content + value.slice(cursor),
-        thoughts,
-        open: false,
-        heldThought: false,
-        partial: false,
-        ambiguous,
-      }
+    if (match[4]) {
+      invoke.lastIndex = match.index
+      if (!invoke.test(value)) break
+      scan.lastIndex = invoke.lastIndex
+      continue
+    }
+    // Buffer potential calls while their shape is unknown. Complete calls keep their original bytes.
+    if (!/^\s*(?:"|$)/.test(value.slice(scan.lastIndex))) continue
+    const callEnd = jsonObjectEnd(value, match.index)
+    if (callEnd < 0) {
+      holdLiveText = true
+      continue
+    }
+    if (!isJsonToolCallObject(value.slice(match.index, callEnd))) continue
+    holdLiveText = true
     scan.lastIndex = callEnd
   }
   const rest = value.slice(cursor)
   return {
     content: content + rest,
     thoughts,
-    open: false,
-    heldThought: false,
-    partial: /<(?:t(?:h(?:i(?:n(?:k(?:i(?:n(?:g)?)?)?)?)?)?)?)?$/i.test(rest),
-    ambiguous,
+    recovered,
+    // A trailing partial tag may become an opening thought in the next cumulative frame.
+    holdLiveText: holdLiveText || (!match && /<(?:t(?:h(?:i(?:n(?:k(?:i(?:n(?:g)?)?)?)?)?)?)?)?$/i.test(rest)),
   }
-}
-
-const TOOL_CALL_MARKER = /<function_calls\b|<invoke\b|\{\s*"type"\s*:\s*"tool_call"/i
-
-// Index just past the call's closing invoke tag, or -1 while it is unfinished.
-function invokeEnd(value, from) {
-  const close = /<\/invoke\s*>/gi
-  close.lastIndex = from
-  return close.exec(value) ? close.lastIndex : -1
 }
 
 // Index just past the brace that closes the JSON object opening at `start`, or -1 while unfinished.
@@ -1224,14 +1179,15 @@ function jsonObjectEnd(value, start) {
   return -1
 }
 
-export function extractReasoningFromMessage(message, wireThinking = "", inlineThoughts = []) {
+export function extractReasoningFromMessage(message, wireThinking = "", inlineThoughts) {
   const blocks = []
   // Keep the wire thought untrimmed so it still extends the reasoning already streamed live.
   if (typeof wireThinking === "string" && wireThinking.trim()) blocks.push(wireThinking)
 
-  const split = typeof message?.content === "string" ? splitThinking(message.content) : undefined
-  const content = split ? split.content : (message?.content ?? null)
-  const thoughts = [...inlineThoughts, ...(split?.thoughts ?? [])].map((thought) => thought.trim()).filter(Boolean)
+  const split =
+    inlineThoughts === undefined && typeof message?.content === "string" ? splitThinking(message.content) : undefined
+  const content = split ? split.content + (split.recovered ?? "") : (message?.content ?? null)
+  const thoughts = (inlineThoughts ?? split?.thoughts ?? []).map((thought) => thought.trim()).filter(Boolean)
   for (const thought of thoughts) {
     if (!blocks.some((existing) => existing === thought || existing.includes(thought))) blocks.push(thought)
   }
@@ -1249,13 +1205,13 @@ export function extractReasoningFromMessage(message, wireThinking = "", inlineTh
 // invisible summary. CookieMonster coding agents may emit tool-call XML/JSON, thinking tags,
 // completion markers, <template> wrappers, or outer markdown fences; strip them so OpenCode's
 // section-heading validation always succeeds.
-export function sanitizeCompactionSummary(finalText, toolCallParts = {}) {
+export function sanitizeCompactionSummary(finalText) {
   let text = typeof finalText === "string" ? finalText : ""
 
   // Drop inline thinking/reasoning blocks if emitted in text. An unclosed block is kept rather than
   // discarding the rest of the summary; any tool call it quotes is stripped below.
   const split = splitThinking(text)
-  text = split.heldThought ? split.content + split.thoughts.at(-1) : split.content
+  text = split.content + (split.recovered ?? "")
   // Drop fenced blocks that wrap tool-call XML (so no empty code fence remains).
   text = text.replace(/\x60{3}[a-zA-Z]*\s*<function_calls>[\s\S]*?<\/function_calls>\s*\x60{3}/gi, "")
   // Drop complete Anthropic-style tool-call XML blocks.

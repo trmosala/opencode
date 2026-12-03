@@ -1957,6 +1957,117 @@ describe("OpenCode 2.2.5 compaction, title, summary, and reasoning handling", ()
     expect(message.content).toBe("Done.")
   })
 
+  test.each([
+    {
+      name: "JSON call quoted in an unclosed thought",
+      text: '<think>Example: {"tool":"sample","type":"tool_call","args":{"value":"EXAMPLE"}}',
+      content: 'Example: {"tool":"sample","type":"tool_call","args":{"value":"EXAMPLE"}}',
+      calls: [],
+    },
+    {
+      name: "delegated JSON quoted in an unclosed thought",
+      text: '<think>Example: {"name":"sample","value":"EXAMPLE"}',
+      content: 'Example: {"name":"sample","value":"EXAMPLE"}',
+      calls: [],
+    },
+    {
+      name: "consecutive JSON calls with different key orders",
+      text: '{"type":"tool_call","tool":"read","args":{"path":"A"}}\n{"tool":"sample","type":"tool_call","args":{"value":"<think>X</think>"}}',
+      content: null,
+      calls: [
+        { name: "read", args: { path: "A" } },
+        { name: "sample", args: { value: "<think>X</think>" } },
+      ],
+    },
+    {
+      name: "reordered JSON calls around a closed thought quoting a call",
+      text: '{"tool":"read","type":"tool_call","args":{"path":"A"}}\n<think>Example: {"type":"tool_call","tool":"sample","args":{"value":"EXAMPLE"}}</think>\n{"tool":"sample","type":"tool_call","args":{"value":"<think>X</think>"}}',
+      content: null,
+      calls: [
+        { name: "read", args: { path: "A" } },
+        { name: "sample", args: { value: "<think>X</think>" } },
+      ],
+    },
+    {
+      name: "delegated JSON after prose in character-by-character frames",
+      text: 'I will pass the string to the tool {"name":"sample","value":"<think>X</think>"}',
+      content: null,
+      calls: [{ name: "sample", args: { value: "<think>X</think>" } }],
+    },
+  ])("normalizes $name with and without streaming", async ({ text, content, calls }) => {
+    const plain = fakeResponse()
+    const streamed = fakeResponse()
+    const request = calls.length ? toolBody(user("Handle this.")) : body(user("Explain this."))
+    const deltas = (response) =>
+      response.body
+        .split("\n\n")
+        .filter((chunk) => chunk.startsWith("data: ") && !chunk.includes("[DONE]"))
+        .map((chunk) => JSON.parse(chunk.slice(6)).choices?.[0]?.delta || {})
+    const bridge = {
+      hasSession: () => false,
+      run: async (_prompt, options) => {
+        if (options.onProgress) {
+          for (let seq = 1; seq <= text.length; seq++) {
+            options.onProgress({ seq, finalText: text.slice(0, seq), finalThinking: "Wire thought." })
+          }
+          expect(deltas(streamed).flatMap((delta) => delta.tool_calls ?? [])).toEqual([])
+          expect(
+            deltas(streamed)
+              .map((delta) => delta.content || "")
+              .join(""),
+          ).toBe("")
+        }
+        return bridgeRun(text, { finalThinking: "Wire thought. Final step." })
+      },
+    }
+    await withNoRunLogs(async () => {
+      await handleChatCompletions({ headers: {} }, plain, request, { bridge })
+      await handleChatCompletions({ headers: {} }, streamed, { ...request, stream: true }, { bridge })
+    })
+
+    const message = JSON.parse(plain.body).choices[0].message
+    expect(message.content).toBe(content)
+    expect(
+      (message.tool_calls ?? []).map((call) => ({
+        name: call.function.name,
+        args: JSON.parse(call.function.arguments),
+      })),
+    ).toEqual(calls)
+
+    const frames = deltas(streamed)
+    expect(frames.map((delta) => delta.content || "").join("")).toBe(message.content ?? "")
+    expect(frames.map((delta) => delta.reasoning_content || "").join("")).toBe(message.reasoning_content)
+    const entries = frames.flatMap((delta) => delta.tool_calls ?? [])
+    expect(entries.map((entry) => entry.function.name).filter(Boolean)).toEqual(calls.map((call) => call.name))
+    expect(
+      calls.map((_, index) =>
+        JSON.parse(
+          entries
+            .filter((entry) => entry.index === index)
+            .map((entry) => entry.function.arguments)
+            .join(""),
+        ),
+      ),
+    ).toEqual(calls.map((call) => call.args))
+    if (!calls.length) expect(entries).toEqual([])
+  })
+
+  test.each(["start </invoke > <think>X</think> end", "start </invoke > <think>X end"])(
+    "preserves the invoke parameter %s before a second call",
+    async (value) => {
+      const invoke = (command) => `<invoke name="bash"><parameter name="command">${command}</parameter></invoke>`
+      const finalText = [invoke(value), invoke("next")].join("\n")
+      const response = fakeResponse()
+      const bridge = { hasSession: () => false, run: async () => bridgeRun(finalText) }
+      await withNoRunLogs(() =>
+        handleChatCompletions({ headers: {} }, response, toolBody(user("Run both.")), { bridge }),
+      )
+
+      const message = JSON.parse(response.body).choices[0].message
+      expect(message.tool_calls.map((call) => JSON.parse(call.function.arguments).command)).toEqual([value, "next"])
+    },
+  )
+
   test("never runs an example call quoted in a thought between two real tool calls", async () => {
     const tag = (name, attrs = "") => "<" + name + attrs + ">"
     const close = (name) => "</" + name + ">"
@@ -1992,10 +2103,11 @@ describe("OpenCode 2.2.5 compaction, title, summary, and reasoning handling", ()
     }
   })
 
-  test("keeps the answer after a thought the model never closed", async () => {
-    const final = "<think>Planning the reply.\n\nHere is the answer."
+  test.each(["", "Here is some background first. "])("keeps an unclosed thought after %j", async (preamble) => {
+    const recovered = "I should respond briefly.\n\nFinal answer: Paris."
+    const final = `${preamble}<think>${recovered}`
     expect(extractReasoningFromMessage({ content: final })).toEqual({
-      content: "Planning the reply.\n\nHere is the answer.",
+      content: preamble + recovered,
     })
 
     const response = fakeResponse()
@@ -2008,7 +2120,9 @@ describe("OpenCode 2.2.5 compaction, title, summary, and reasoning handling", ()
           bridge: {
             hasSession: () => false,
             run: async (_prompt, options) => {
-              options.onProgress?.({ seq: 1, finalText: "<think>Planning", finalThinking: "" })
+              for (let seq = 1; seq <= final.length; seq++) {
+                options.onProgress?.({ seq, finalText: final.slice(0, seq), finalThinking: "" })
+              }
               return bridgeRun(final)
             },
           },
@@ -2021,7 +2135,7 @@ describe("OpenCode 2.2.5 compaction, title, summary, and reasoning handling", ()
       .filter((chunk) => chunk.startsWith("data: ") && !chunk.includes("[DONE]"))
       .map((chunk) => JSON.parse(chunk.slice(6)).choices?.[0]?.delta?.content || "")
       .join("")
-    expect(content).toBe("Planning the reply.\n\nHere is the answer.")
+    expect(content).toBe(preamble + recovered)
   })
 
   test("sanitizeCompactionSummary drops thoughts after a tool call and before an unclosed thought", () => {

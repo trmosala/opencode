@@ -1,5 +1,7 @@
 import { looksLikeIncompleteAnthropicToolCall } from "./anthropicToolFormat.mjs"
 
+export const INVOKE_PATTERN = /<invoke\b([^>]*)>([\s\S]*?)<\/invoke>/gi
+
 export function chooseAssistantResponse(finalText, toolCallParts, alternateAssistantTexts = []) {
   const fromText = normalizeAssistantMessage(finalText)
   const fromParts = normalizeFromToolCallParts(toolCallParts)
@@ -152,7 +154,7 @@ export function normalizeAssistantMessage(content) {
     }
   }
 
-  if (parsed.type === "tool_call" && parsed.tool) {
+  if (isTypedToolCall(parsed)) {
     return {
       content: null,
       tool_calls: [
@@ -224,10 +226,7 @@ export function parseAnthropicXmlToolCalls(content) {
   }
 
   const calls = []
-  const invokeRegex = /<invoke\b([^>]*)>([\s\S]*?)<\/invoke>/gi
-  let match
-
-  while ((match = invokeRegex.exec(content)) !== null) {
+  for (const match of content.matchAll(INVOKE_PATTERN)) {
     const attributes = parseXmlAttributes(match[1])
     const name = attributes.name
     if (!name) continue
@@ -391,6 +390,23 @@ function parseStrictJson(content) {
   }
 }
 
+function isTypedToolCall(value) {
+  return value?.type === "tool_call" && Boolean(value.tool)
+}
+
+function delegatedAgentName(value) {
+  return value?.type !== "tool_call" && typeof value?.name === "string" ? value.name.trim() : ""
+}
+
+export function isJsonToolCallObject(content) {
+  if (isTypedToolCall(parseStrictJson(content))) return true
+  try {
+    return Boolean(delegatedAgentName(JSON.parse(content)))
+  } catch {
+    return false
+  }
+}
+
 function parseJsonWithRawWindowsPathRepair(content) {
   const repaired = repairRawWindowsBackslashesInJsonStrings(content)
 
@@ -467,9 +483,9 @@ function parseDelegatedAgentJson(content) {
   for (const candidate of extractJsonObjects(content).reverse()) {
     try {
       const parsed = JSON.parse(candidate)
-      const name = typeof parsed?.name === "string" ? parsed.name.trim() : ""
+      const name = delegatedAgentName(parsed)
 
-      if (!name || parsed?.type === "tool_call") {
+      if (!name) {
         continue
       }
 
@@ -561,7 +577,7 @@ function parseTrailingToolCallArray(content) {
     return null
   }
 
-  if (!parsed.every((call) => call?.type === "tool_call" && call.tool)) {
+  if (!parsed.every(isTypedToolCall)) {
     return null
   }
 
@@ -593,7 +609,7 @@ function parseTrailingToolCallJsons(content) {
       break
     }
 
-    if (!(parsed?.type === "tool_call" && parsed.tool)) {
+    if (!isTypedToolCall(parsed)) {
       break
     }
 
@@ -624,7 +640,7 @@ function parseLeadingToolCallJson(content) {
   try {
     const parsed = parseJsonWithRawWindowsPathRepair(firstObject.text)
 
-    return parsed?.type === "tool_call" && parsed.tool ? parsed : null
+    return isTypedToolCall(parsed) ? parsed : null
   } catch {
     return null
   }
@@ -652,7 +668,7 @@ function parseEmbeddedToolCallJsons(content) {
       continue
     }
 
-    if (parsed?.type === "tool_call" && parsed.tool) {
+    if (isTypedToolCall(parsed)) {
       calls.push(parsed)
     }
   }
