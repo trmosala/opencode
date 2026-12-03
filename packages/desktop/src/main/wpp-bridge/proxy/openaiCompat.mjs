@@ -14,7 +14,13 @@ import {
   threadContextUsage,
 } from "./sessionThreads.mjs"
 import { extensionBridge } from "./extensionBridge.mjs"
-import { chooseAssistantResponse, INVOKE_PATTERN, isJsonToolCallObject } from "./toolCallNormalizer.mjs"
+import {
+  chooseAssistantResponse,
+  INVOKE_PATTERN,
+  isJsonToolCall,
+  jsonCandidateEnd,
+  stripToolCallMarkup,
+} from "./toolCallNormalizer.mjs"
 import { StreamGate } from "./streamGate.mjs"
 import {
   createChatCompletionResponse,
@@ -255,7 +261,7 @@ export async function handleChatCompletions(request, response, body, { bridge = 
     // (sanitizeCompactionSummary) before any text is emitted, so we never stream it incrementally.
     // Tool-bearing turns stream through a one-sentence quarantine. Completed safe sentences flow
     // live, while the current sentence remains reversible until the final response is checked for a
-    // required tool call. Raw tool-call XML/JSON remains suppressed by StreamGate.
+    // required tool call. The splitter and StreamGate keep raw calls out of live prose.
     let streamSession = body.stream && !isCompaction ? createStreamSession({ sentenceQuarantine: hasTools }) : null
     // Phase-capable GPT tool turns stay buffered until their final shape proves that a progress
     // preamble and tool call belong to the same assistant response. Preserve the established live
@@ -302,8 +308,9 @@ export async function handleChatCompletions(request, response, body, { bridge = 
               }
               if (typeof frame.finalText !== "string" || !frame.finalText) return
               const live = splitThinking(frame.finalText)
-              if (live.holdLiveText || !live.content) return
-              const { delta } = streamSession.update(live.content)
+              const content = live.content.slice(0, live.liveEnd).trimEnd()
+              if (!content) return
+              const { delta } = streamSession.update(content)
               if (!delta) return
               attempt.streamed = true
               writeContentDelta(response, streamBase, delta)
@@ -522,10 +529,12 @@ export async function handleChatCompletions(request, response, body, { bridge = 
           tool_calls: undefined,
           finish_reason: "stop",
         }
-      : stripTaskCompleteMarker(chooseBridgeAnswer(o1CodeRun, answer))
+      : chooseBridgeAnswer(o1CodeRun, answer)
     const normalized = isCompaction
       ? rawNormalized
-      : extractReasoningFromMessage(rawNormalized, finalThinking, answer.thoughts)
+      : stripTaskCompleteMarker(
+          extractReasoningFromMessage(rawNormalized, finalThinking, answer.thoughts, answer.recovered),
+        )
     if (!isCompaction) {
       normalizeToolCallArguments(normalized.tool_calls, body.tools)
     }
@@ -723,10 +732,7 @@ function alternateAssistantTexts(run) {
 
 function chooseBridgeAnswer(run, answer = splitThinking(run?.response?.finalText || run?.finalText || "")) {
   const toolCallParts = run?.response?.toolCallParts || run?.toolCallParts || {}
-  const normalized = chooseAssistantResponse(answer.content, toolCallParts, alternateAssistantTexts(run))
-  // Recovered text can be displayed only after all tool-call sources have been checked.
-  if (answer.recovered === undefined || normalized?.tool_calls?.length) return normalized
-  return { ...normalized, content: (normalized?.content ?? "") + answer.recovered }
+  return chooseAssistantResponse(answer.content, toolCallParts, alternateAssistantTexts(run))
 }
 
 // A required first tool-routing step is a protocol invariant, not a prose-classification problem.
@@ -898,7 +904,6 @@ function createStreamSession({ sentenceQuarantine = false } = {}) {
   }
 }
 
-// Close out a streamed completion using the authoritative normalized result. Three shapes:
 // Flush the rest of the authoritative answer before emitting any structured tool calls.
 // Always terminates the stream via finishChatCompletion. The caller must unsubscribe from progress
 // BEFORE calling this so a late frame can't interleave a delta after finish_reason.
@@ -1088,14 +1093,15 @@ function splitThinking(text) {
   const value = String(text || "")
   const thoughts = []
   // Skip each invoke individually so thoughts between invokes in one wrapper are still removed.
-  const scan = /^[ \t]{0,3}(`{3,}|~{3,})|(`+)|<(think|thinking)>|(<invoke\b)|\{/gim
+  const scan = /^[ \t]{0,3}(`{3,}|~{3,})|(`+)|<(think|thinking)>|(<invoke\b)|(<function_calls\b)|[[{]/gim
   const invoke = new RegExp(INVOKE_PATTERN, "iy")
   const blankLine = /\n[ \t]*\r?\n/
   let content = ""
   let recovered
   let cursor = 0
   let looseTick = -1
-  let holdLiveText = false
+  let jsonEnd = 0
+  let liveEnd = value.length
   let match
   while ((match = scan.exec(value)) !== null) {
     if (match[1]) {
@@ -1116,8 +1122,9 @@ function splitThinking(text) {
       else looseTick = match.index
       continue
     }
+    const position = content.length + match.index - cursor
     if (match[3]) {
-      if (looseTick >= 0 && !blankLine.test(value.slice(looseTick, match.index))) holdLiveText = true
+      if (looseTick >= 0 && !blankLine.test(value.slice(looseTick, match.index))) liveEnd = Math.min(liveEnd, position)
       const end = new RegExp(`</${match[3]}>[ \\t]*(?:\\r?\\n)*`, "gi")
       end.lastIndex = scan.lastIndex
       const close = end.exec(value)
@@ -1125,7 +1132,7 @@ function splitThinking(text) {
       if (!close) {
         recovered = value.slice(scan.lastIndex)
         cursor = value.length
-        holdLiveText = true
+        liveEnd = Math.min(liveEnd, position)
         break
       }
       thoughts.push(value.slice(scan.lastIndex, close.index))
@@ -1133,67 +1140,58 @@ function splitThinking(text) {
       scan.lastIndex = cursor
       continue
     }
-    if (match[4]) {
+    if (match[4] || match[5]) {
+      liveEnd = Math.min(liveEnd, position)
+      if (match[5]) continue
       invoke.lastIndex = match.index
       if (!invoke.test(value)) break
       scan.lastIndex = invoke.lastIndex
       continue
     }
-    // Buffer potential calls while their shape is unknown. Complete calls keep their original bytes.
-    if (!/^\s*(?:"|$)/.test(value.slice(scan.lastIndex))) continue
-    const callEnd = jsonObjectEnd(value, match.index)
-    if (callEnd < 0) {
-      holdLiveText = true
+    if (match.index < jsonEnd) continue
+    const end = jsonCandidateEnd(value, match.index)
+    if (end === undefined) continue
+    if (end < 0) {
+      // Keep scanning for thoughts in the tail without probing its nested braces again.
+      jsonEnd = value.length
+      liveEnd = Math.min(liveEnd, position)
       continue
     }
-    if (!isJsonToolCallObject(value.slice(match.index, callEnd))) continue
-    holdLiveText = true
-    scan.lastIndex = callEnd
+    if (isJsonToolCall(value.slice(match.index, end))) liveEnd = Math.min(liveEnd, position)
+    scan.lastIndex = end
   }
   const rest = value.slice(cursor)
+  // A trailing partial tag may become a thought or call in the next cumulative frame.
+  const tail = match ? null : rest.match(/<[a-z_]*$/i)
+  if (
+    tail &&
+    ["<think>", "<thinking>", "<invoke", "<function_calls"].some((tag) => tag.startsWith(tail[0].toLowerCase()))
+  ) {
+    liveEnd = Math.min(liveEnd, content.length + tail.index)
+  }
   return {
     content: content + rest,
     thoughts,
     recovered,
-    // A trailing partial tag may become an opening thought in the next cumulative frame.
-    holdLiveText: holdLiveText || (!match && /<(?:t(?:h(?:i(?:n(?:k(?:i(?:n(?:g)?)?)?)?)?)?)?)?$/i.test(rest)),
+    liveEnd,
   }
 }
 
-// Index just past the brace that closes the JSON object opening at `start`, or -1 while unfinished.
-// Braces inside JSON strings do not count.
-function jsonObjectEnd(value, start) {
-  let depth = 0
-  let inString = false
-  for (let index = start; index < value.length; index++) {
-    const char = value[index]
-    if (inString) {
-      if (char === "\\") index++
-      else if (char === '"') inString = false
-      continue
-    }
-    if (char === '"') inString = true
-    else if (char === "{") depth++
-    else if (char === "}" && --depth === 0) return index + 1
-  }
-  return -1
-}
-
-export function extractReasoningFromMessage(message, wireThinking = "", inlineThoughts) {
+export function extractReasoningFromMessage(message, wireThinking = "", inlineThoughts = [], recovered = "") {
   const blocks = []
   // Keep the wire thought untrimmed so it still extends the reasoning already streamed live.
   if (typeof wireThinking === "string" && wireThinking.trim()) blocks.push(wireThinking)
 
-  const split =
-    inlineThoughts === undefined && typeof message?.content === "string" ? splitThinking(message.content) : undefined
-  const content = split ? split.content + (split.recovered ?? "") : (message?.content ?? null)
-  const thoughts = (inlineThoughts ?? split?.thoughts ?? []).map((thought) => thought.trim()).filter(Boolean)
+  const split = typeof message?.content === "string" ? splitThinking(message.content) : undefined
+  const visible = message?.tool_calls?.length ? "" : stripToolCallMarkup((split?.recovered ?? "") + recovered)
+  const content = visible ? (split?.content ?? "") + visible : (split?.content ?? message?.content ?? null)
+  const thoughts = [...inlineThoughts, ...(split?.thoughts ?? [])].map((thought) => thought.trim()).filter(Boolean)
   for (const thought of thoughts) {
     if (!blocks.some((existing) => existing === thought || existing.includes(thought))) blocks.push(thought)
   }
 
   const reasoning_content = blocks.join("\n\n")
-  if (!reasoning_content.trim()) return split ? { ...message, content } : message
+  if (!reasoning_content.trim()) return split || visible ? { ...message, content } : message
   return {
     ...message,
     content,

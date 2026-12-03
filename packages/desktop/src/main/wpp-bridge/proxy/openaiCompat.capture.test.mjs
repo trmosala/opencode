@@ -656,6 +656,7 @@ describe("required tool-call recovery", () => {
     expect(shouldRecoverMissingRequiredToolCall(gpt, announcement)).toBe(true)
     expect(shouldRecoverMissingRequiredToolCall(toolBody(...messages), announcement)).toBe(false)
     expect(shouldRecoverMissingRequiredToolCall(gpt, bridgeRun("Review complete.\nCM_TASK_COMPLETE_V1"))).toBe(false)
+    expect(shouldRecoverMissingRequiredToolCall(gpt, bridgeRun("<think>I’ll create the report next."))).toBe(false)
   })
 
   test("discards the no-tool answer and replays once with targeted tool recovery", async () => {
@@ -776,6 +777,48 @@ describe("required tool-call recovery", () => {
     expect(response.body).not.toContain("<function_calls>")
   })
 
+  test.each(
+    ["JSON", "XML"].flatMap((format) =>
+      ["one frame", "two frames", "character frames"].map((frames) => ({ format, frames })),
+    ),
+  )("streams the $format preamble once in $frames", async ({ format, frames }) => {
+    const preamble = "I will inspect the document. I will check its title. "
+    const call =
+      format === "JSON"
+        ? '{"type":"tool_call","tool":"sample","args":{}}'
+        : '<function_calls><invoke name="sample"></invoke></function_calls>'
+    const text = preamble + call
+    const ends =
+      frames === "one frame"
+        ? [text.length]
+        : frames === "two frames"
+          ? [preamble.length, text.length]
+          : Array.from({ length: text.length }, (_, index) => index + 1)
+    const response = fakeResponse()
+    const bridge = {
+      hasSession: () => false,
+      run: async (_prompt, options) => {
+        expect(options.onProgress).toBeFunction()
+        for (const end of ends) options.onProgress({ seq: end, finalText: text.slice(0, end) })
+        const live = streamDeltas(response)
+          .map((delta) => delta.content || "")
+          .join("")
+        expect(live).toBe("I will inspect the document. ")
+        return bridgeRun(text)
+      },
+    }
+    const request = { ...toolBody(user("Handle this.")), stream: true }
+    await withNoRunLogs(() => handleChatCompletions({ headers: {} }, response, request, { bridge }))
+    const deltas = streamDeltas(response)
+    expect(deltas.map((delta) => delta.content || "").join("")).toBe(preamble.trimEnd())
+    expect(
+      deltas
+        .flatMap((delta) => delta.tool_calls ?? [])
+        .map((call) => call.function.name)
+        .filter(Boolean),
+    ).toEqual(["sample"])
+  })
+
   test("returns a typed error when the bounded replay also omits the required tool call", async () => {
     const response = fakeResponse()
     const bridge = {
@@ -798,6 +841,22 @@ describe("required tool-call recovery", () => {
 })
 
 describe("incomplete task recovery", () => {
+  test("continues when an unclosed thought contains the completion marker", async () => {
+    const request = toolBody(user("Handle this."))
+    const response = fakeResponse()
+    const thought =
+      '<think>I could use <invoke name="sample"><parameter name="value">test</parameter></invoke>\nCM_TASK_COMPLETE_V1'
+    let calls = 0
+    const bridge = {
+      hasSession: () => false,
+      run: async () => bridgeRun(++calls === 1 ? thought : "Done.\nCM_TASK_COMPLETE_V1"),
+    }
+    expect(shouldRecoverIncompleteTask(request, bridgeRun(thought))).toBe(true)
+    await withNoRunLogs(() => handleChatCompletions({ headers: {} }, response, request, { bridge }))
+    expect(calls).toBe(2)
+    expect(JSON.parse(response.body).choices[0].message.content).toBe("Done.")
+  })
+
   test("rejects an XML intention as a completed task", () => {
     expect(
       shouldRecoverIncompleteTask(
@@ -1961,14 +2020,33 @@ describe("OpenCode 2.2.5 compaction, title, summary, and reasoning handling", ()
     {
       name: "JSON call quoted in an unclosed thought",
       text: '<think>Example: {"tool":"sample","type":"tool_call","args":{"value":"EXAMPLE"}}',
-      content: 'Example: {"tool":"sample","type":"tool_call","args":{"value":"EXAMPLE"}}',
+      content: "Example:",
       calls: [],
     },
     {
       name: "delegated JSON quoted in an unclosed thought",
       text: '<think>Example: {"name":"sample","value":"EXAMPLE"}',
-      content: 'Example: {"name":"sample","value":"EXAMPLE"}',
+      content: "Example:",
       calls: [],
+    },
+    {
+      name: "bare and wrapped XML quoted in an unclosed thought",
+      text: '<think>Example: <invoke name="sample"></invoke><function_calls><invoke name="preview"></invoke></function_calls>',
+      content: "Example:",
+      calls: [],
+    },
+    {
+      name: "XML quoted inside a JSON call argument",
+      text: '{"tool":"sample","type":"tool_call","args":{"value":"<think>Example: <invoke name=\'preview\'><parameter name=\'value\'>test</parameter></invoke></think>"}}',
+      content: null,
+      calls: [
+        {
+          name: "sample",
+          args: {
+            value: "<think>Example: <invoke name='preview'><parameter name='value'>test</parameter></invoke></think>",
+          },
+        },
+      ],
     },
     {
       name: "consecutive JSON calls with different key orders",
@@ -1991,18 +2069,21 @@ describe("OpenCode 2.2.5 compaction, title, summary, and reasoning handling", ()
     {
       name: "delegated JSON after prose in character-by-character frames",
       text: 'I will pass the string to the tool {"name":"sample","value":"<think>X</think>"}',
-      content: null,
+      content: "I will pass the string to the tool",
       calls: [{ name: "sample", args: { value: "<think>X</think>" } }],
     },
   ])("normalizes $name with and without streaming", async ({ text, content, calls }) => {
     const plain = fakeResponse()
     const streamed = fakeResponse()
-    const request = calls.length ? toolBody(user("Handle this.")) : body(user("Explain this."))
-    const deltas = (response) =>
-      response.body
-        .split("\n\n")
-        .filter((chunk) => chunk.startsWith("data: ") && !chunk.includes("[DONE]"))
-        .map((chunk) => JSON.parse(chunk.slice(6)).choices?.[0]?.delta || {})
+    const request = calls.length
+      ? {
+          ...body(user("Handle this.")),
+          tools: ["sample", "preview", "read"].map((name) => ({
+            type: "function",
+            function: { name, parameters: { type: "object" } },
+          })),
+        }
+      : body(user("Explain this."))
     const bridge = {
       hasSession: () => false,
       run: async (_prompt, options) => {
@@ -2010,9 +2091,9 @@ describe("OpenCode 2.2.5 compaction, title, summary, and reasoning handling", ()
           for (let seq = 1; seq <= text.length; seq++) {
             options.onProgress({ seq, finalText: text.slice(0, seq), finalThinking: "Wire thought." })
           }
-          expect(deltas(streamed).flatMap((delta) => delta.tool_calls ?? [])).toEqual([])
+          expect(streamDeltas(streamed).flatMap((delta) => delta.tool_calls ?? [])).toEqual([])
           expect(
-            deltas(streamed)
+            streamDeltas(streamed)
               .map((delta) => delta.content || "")
               .join(""),
           ).toBe("")
@@ -2034,7 +2115,7 @@ describe("OpenCode 2.2.5 compaction, title, summary, and reasoning handling", ()
       })),
     ).toEqual(calls)
 
-    const frames = deltas(streamed)
+    const frames = streamDeltas(streamed)
     expect(frames.map((delta) => delta.content || "").join("")).toBe(message.content ?? "")
     expect(frames.map((delta) => delta.reasoning_content || "").join("")).toBe(message.reasoning_content)
     const entries = frames.flatMap((delta) => delta.tool_calls ?? [])
@@ -2050,6 +2131,68 @@ describe("OpenCode 2.2.5 compaction, title, summary, and reasoning handling", ()
       ),
     ).toEqual(calls.map((call) => call.args))
     if (!calls.length) expect(entries).toEqual([])
+  })
+
+  test("extracts and deduplicates reasoning inside a fenced JSON final answer", async () => {
+    const text = [
+      "<think>Private plan.</think>",
+      "\x60\x60\x60json",
+      '{"type":"final","message":"<think>Private plan.</think>Done."}',
+      "\x60\x60\x60",
+    ].join("\n")
+    const plain = fakeResponse()
+    const streamed = fakeResponse()
+    const request = body(user("Explain this."))
+    const bridge = {
+      hasSession: () => false,
+      run: async (_prompt, options) => {
+        for (let end = 1; end <= text.length; end++) options.onProgress?.({ seq: end, finalText: text.slice(0, end) })
+        return bridgeRun(text)
+      },
+    }
+    await withNoRunLogs(async () => {
+      await handleChatCompletions({ headers: {} }, plain, request, { bridge })
+      await handleChatCompletions({ headers: {} }, streamed, { ...request, stream: true }, { bridge })
+    })
+    const message = JSON.parse(plain.body).choices[0].message
+    expect(message.content).toBe("Done.")
+    expect(message.reasoning_content).toBe("Private plan.")
+    expect(
+      streamDeltas(streamed)
+        .map((delta) => delta.content || "")
+        .join(""),
+    ).toBe(message.content)
+    expect(
+      streamDeltas(streamed)
+        .map((delta) => delta.reasoning_content || "")
+        .join(""),
+    ).toBe(message.reasoning_content)
+  })
+
+  test("scans nested JSON in cumulative frames within 75 ms", async () => {
+    const text = '{"child":'.repeat(200) + JSON.stringify("x".repeat(12_000)) + "}".repeat(200)
+    const response = fakeResponse()
+    let elapsed = Infinity
+    const bridge = {
+      hasSession: () => false,
+      run: async (_prompt, options) => {
+        const start = performance.now()
+        for (let end = 256; end < text.length + 256; end += 256) {
+          options.onProgress({ seq: end, finalText: text.slice(0, end) })
+        }
+        elapsed = performance.now() - start
+        return bridgeRun(text)
+      },
+    }
+    await withNoRunLogs(() =>
+      handleChatCompletions({ headers: {} }, response, { ...body(user("Explain this.")), stream: true }, { bridge }),
+    )
+    expect(
+      streamDeltas(response)
+        .map((delta) => delta.content || "")
+        .join(""),
+    ).toBe(text)
+    expect(elapsed).toBeLessThan(75)
   })
 
   test.each(["start </invoke > <think>X</think> end", "start </invoke > <think>X end"])(
@@ -2194,6 +2337,13 @@ function fakeResponse() {
       this.body += chunk
     },
   }
+}
+
+function streamDeltas(response) {
+  return response.body
+    .split("\n\n")
+    .filter((chunk) => chunk.startsWith("data: {"))
+    .map((chunk) => JSON.parse(chunk.slice(6)).choices?.[0]?.delta || {})
 }
 
 async function withNoRunLogs(fn) {
