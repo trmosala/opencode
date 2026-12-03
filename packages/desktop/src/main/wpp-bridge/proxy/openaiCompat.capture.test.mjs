@@ -793,7 +793,7 @@ describe("required tool-call recovery", () => {
     ["JSON", "XML"].flatMap((format) =>
       ["one frame", "two frames", "character frames"].map((frames) => ({ format, frames })),
     ),
-  )("keeps the dev $format preamble behavior in $frames", async ({ format, frames }) => {
+  )("streams the $format preamble once in $frames", async ({ format, frames }) => {
     const preamble = "I will inspect the document. I will check its title. "
     const call =
       format === "JSON"
@@ -815,22 +815,72 @@ describe("required tool-call recovery", () => {
         const live = streamDeltas(response)
           .map((delta) => delta.content || "")
           .join("")
-        expect(live).toBe(preamble)
+        expect(live).toBe(format === "XML" ? preamble.trimEnd() : preamble)
         return bridgeRun(text)
       },
     }
     const request = { ...toolBody(user("Handle this.")), stream: true }
     await withNoRunLogs(() => handleChatCompletions({ headers: {} }, response, request, { bridge }))
     const deltas = streamDeltas(response)
-    expect(deltas.map((delta) => delta.content || "").join("")).toBe(
-      preamble + (format === "XML" ? preamble.trimEnd() : ""),
-    )
+    expect(deltas.map((delta) => delta.content || "").join("")).toBe(format === "XML" ? preamble.trimEnd() : preamble)
     expect(
       deltas
         .flatMap((delta) => delta.tool_calls ?? [])
         .map((call) => call.function.name)
         .filter(Boolean),
     ).toEqual(["sample"])
+  })
+
+  test("matches the non-streamed XML preamble and call across frame splits", async () => {
+    const preamble = "I found the file. I will read it now."
+    const raw =
+      preamble +
+      '\n<function_calls>\n<invoke name="read">\n<parameter name="filePath">b.md</parameter>\n</invoke>\n</function_calls>'
+    const request = toolBody(user("Read the file."))
+    const plain = fakeResponse()
+    const bridge = {
+      hasSession: () => false,
+      run: async () => bridgeRun(raw),
+    }
+
+    await withNoRunLogs(() => handleChatCompletions({ headers: {} }, plain, request, { bridge }))
+    const message = JSON.parse(plain.body).choices[0].message
+    expect(message.content).toBe(preamble)
+    expect(message.tool_calls.map((call) => call.function)).toEqual([
+      { name: "read", arguments: '{"filePath":"b.md"}' },
+    ])
+
+    for (const ends of [
+      Array.from({ length: raw.length }, (_, index) => index + 1),
+      [preamble.length + 1, raw.length],
+      [raw.length],
+    ]) {
+      const response = fakeResponse()
+      await withNoRunLogs(() =>
+        handleChatCompletions(
+          { headers: {} },
+          response,
+          { ...request, stream: true },
+          {
+            bridge: {
+              ...bridge,
+              run: async (_prompt, options) => {
+                for (const end of ends) options.onProgress({ seq: end, finalText: raw.slice(0, end) })
+                return bridgeRun(raw)
+              },
+            },
+          },
+        ),
+      )
+      expect(
+        streamDeltas(response)
+          .map((delta) => delta.content || "")
+          .join(""),
+      ).toBe(message.content)
+      expect(streamedToolCalls(response).map((call) => call.function)).toEqual(
+        message.tool_calls.map((call) => call.function),
+      )
+    }
   })
 
   test("returns a typed error when the bounded replay also omits the required tool call", async () => {

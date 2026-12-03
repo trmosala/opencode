@@ -17,7 +17,7 @@ describe("StreamGate sentence quarantine", () => {
     const gate = new StreamGate({ sentenceQuarantine: true })
     const text = 'I will inspect the tree.\n<function_calls><invoke name="bash">'
 
-    expect(gate.update(text).delta).toBe("I will inspect the tree.\n")
+    expect(gate.update(text).delta).toBe("I will inspect the tree.")
     expect(gate.state).toBe("suppressed")
   })
 })

@@ -94,13 +94,21 @@ export class StreamGate {
     const markerIndex = firstToolCallMarker(this.cumulative)
     // Otherwise stop short of a trailing fragment that could be the start of a marker split across
     // frames (e.g. cumulative ending in "{\"ty" or "<inv"), so we never stream a partial marker.
-    let emitEnd = markerIndex >= 0 ? markerIndex : this.cumulative.length - trailingMarkerPrefixLength(this.cumulative)
+    const proseEnd =
+      markerIndex >= 0 ? markerIndex : this.cumulative.length - trailingMarkerPrefixLength(this.cumulative)
+    let emitEnd = proseEnd
 
     // Tool-bearing turns need one reversible sentence so a terminal no-tool answer can be discarded
     // after the final structural check without flashing in the UI. Release prose only once the next
     // sentence begins; trailingDiff() flushes the final held sentence for an ordinary response.
     if (this.sentenceQuarantine) {
       emitEnd = sentenceReleaseEnd(this.cumulative, emitEnd)
+    }
+
+    // XML normalization trims the separator before the call. Keep it buffered while the
+    // next characters are still unknown, or omit it once an XML call starts.
+    if (emitEnd === proseEnd && (markerIndex < 0 || this.cumulative[markerIndex] === "<")) {
+      while (emitEnd > this.#emittedLength && /\s/.test(this.cumulative[emitEnd - 1])) emitEnd -= 1
     }
 
     if (emitEnd <= this.#emittedLength) {

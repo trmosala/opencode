@@ -890,7 +890,7 @@ function createStreamSession({ sentenceQuarantine = false } = {}) {
 }
 
 // Close out a streamed completion using the authoritative normalized result. Three shapes:
-//  1. tool_calls → the gate suppressed all live prose; emit structured tool-call chunks.
+//  1. tool_calls → finish the preamble, then emit structured tool-call chunks.
 //  2. prose already streamed live → emit only the trailing diff (normalized content past what we
 //     already sent), so the client isn't sent duplicate text.
 //  3. nothing streamed yet (short/undecided prose, or a leading-brace turn the normalizer decided
@@ -933,7 +933,9 @@ function finalizeStreamedCompletion(
   }
 
   if (Array.isArray(tool_calls) && tool_calls.length > 0) {
-    if (content) {
+    if (!recoveryReplay && streamSession.hasStreamed()) {
+      writeContentDelta(response, streamBase, streamSession.trailingDiff(content))
+    } else if (content) {
       writeContentBody(response, streamBase, content)
     }
     writeToolCallChunks(response, streamBase, tool_calls)
