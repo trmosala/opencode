@@ -3,6 +3,7 @@ import { mkdtemp, readdir, rm } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { MODEL_PROFILES } from "./modelProfiles.mjs"
+import { StreamGate } from "./streamGate.mjs"
 import { chooseAssistantResponse } from "./toolCallNormalizer.mjs"
 
 // openaiCompat -> extensionBridge -> worker-pool -> session.ts imports electron; the shared stub in
@@ -662,12 +663,12 @@ describe("required tool-call recovery", () => {
         gpt,
         bridgeRun("<think>I’ll create the report next.</think>Review complete."),
       ),
-    ).toBe(false)
+    ).toBe(true)
     const encoded = JSON.stringify({
       type: "final",
       message: "<think>I’ll create the report next.</think>Review complete.",
     })
-    expect(shouldRecoverMissingRequiredToolCall(gpt, bridgeRun(encoded))).toBe(false)
+    expect(shouldRecoverMissingRequiredToolCall(gpt, bridgeRun(encoded))).toBe(true)
   })
 
   test("discards the no-tool answer and replays once with targeted tool recovery", async () => {
@@ -854,13 +855,56 @@ describe("required tool-call recovery", () => {
 })
 
 describe("incomplete task recovery", () => {
+  test.each([
+    {
+      name: "a completion marker immediately after a mid-text thought",
+      finalText: "Finished.<think>plan</think>\nCM_TASK_COMPLETE_V1",
+      request: toolBody(user("Finish this.")),
+      content: "Finished.<think>plan</think>",
+      turns: 1,
+    },
+    {
+      name: "a leading thought reporting unfinished work after a read",
+      finalText: "<think>The requested review remains incomplete.</think>I reviewed a.md.\nCM_TASK_COMPLETE_V1",
+      request: {
+        ...body(
+          user("Review both a.md and b.md."),
+          {
+            role: "assistant",
+            content: null,
+            tool_calls: [
+              { id: "read-a", type: "function", function: { name: "read", arguments: '{"filePath":"a.md"}' } },
+            ],
+          },
+          { role: "tool", tool_call_id: "read-a", content: "Contents of a.md" },
+        ),
+        tools: [{ type: "function", function: { name: "read", parameters: { type: "object" } } }],
+        tool_choice: "required",
+      },
+      content: "I reviewed both files.",
+      turns: 2,
+    },
+  ])("keeps dev's provider turn count for $name", async ({ finalText, request, content, turns }) => {
+    const response = fakeResponse()
+    let calls = 0
+    const bridge = {
+      hasSession: () => false,
+      run: async () => bridgeRun(++calls === 1 ? finalText : "I reviewed both files.\nCM_TASK_COMPLETE_V1"),
+    }
+    await withNoRunLogs(() => handleChatCompletions({ headers: {} }, response, request, { bridge }))
+    expect(response.statusCode).toBe(200)
+    expect(calls).toBe(turns)
+    expect(JSON.parse(response.body).choices[0].message.content).toBe(content)
+  })
+
   test.each(
     [
-      { thought: "<think>I could not complete the task.</think>Done.\nCM_TASK_COMPLETE_V1", shouldRecover: false },
+      { thought: "<think>I could not complete the task.</think>Done.\nCM_TASK_COMPLETE_V1", shouldRecover: true },
       { thought: "<think>I could use a tool.\nCM_TASK_COMPLETE_V1</think>Pending.", shouldRecover: true },
+      { thought: "<think>Plan.</think>Done.\nCM_TASK_COMPLETE_V1", shouldRecover: false },
     ].flatMap((scenario) => [false, true].map((stream) => ({ ...scenario, stream }))),
   )(
-    "checks completion on decoded visible JSON text (recover=$shouldRecover, stream=$stream)",
+    "checks completion on the raw normalized final envelope (recover=$shouldRecover, stream=$stream)",
     async ({ thought, shouldRecover, stream }) => {
       const finalText = JSON.stringify({ type: "final", message: thought })
       const request = { ...toolBody(user("Handle this.")), stream }
@@ -1812,7 +1856,7 @@ describe("OpenCode 2.2.5 compaction, title, summary, and reasoning handling", ()
     expect(content).toBe("Here is the explanation.")
   })
 
-  test("streams an indented answer after a thought without corrupting the stream cursor", async () => {
+  test("drops leading whitespace after a complete leading thought", async () => {
     const text = "<think>plan</think>\n    indented answer ending spaces."
     const response = fakeResponse()
     await withNoRunLogs(() =>
@@ -1841,7 +1885,7 @@ describe("OpenCode 2.2.5 compaction, title, summary, and reasoning handling", ()
       .split("\n\n")
       .filter((chunk) => chunk.startsWith("data: ") && !chunk.includes("[DONE]"))
       .map((chunk) => JSON.parse(chunk.slice(6)).choices?.[0]?.delta || {})
-    expect(deltas.map((d) => d.content || "").join("")).toBe("    indented answer ending spaces.")
+    expect(deltas.map((d) => d.content || "").join("")).toBe("indented answer ending spaces.")
     expect(deltas.map((d) => d.reasoning_content || "").join("")).toBe("plan")
   })
 
@@ -1949,8 +1993,8 @@ describe("OpenCode 2.2.5 compaction, title, summary, and reasoning handling", ()
     expect(JSON.parse(message.tool_calls[0].function.arguments).command).toBe(command)
   })
 
-  test("holds back a partial think tag that follows other text in a live frame", async () => {
-    const final = "Checking the configuration now. <think>plan</think>\nDone."
+  test("holds partial and unclosed leading tags out of live content", async () => {
+    const final = "<think>Checking the configuration now.</think>\nDone."
     const response = fakeResponse()
     await withNoRunLogs(() =>
       handleChatCompletions(
@@ -1961,8 +2005,14 @@ describe("OpenCode 2.2.5 compaction, title, summary, and reasoning handling", ()
           bridge: {
             hasSession: () => false,
             run: async (_prompt, options) => {
-              options.onProgress?.({ seq: 1, finalText: "Checking the configuration now. <thi", finalThinking: "" })
-              options.onProgress?.({ seq: 2, finalText: final, finalThinking: "" })
+              options.onProgress?.({ seq: 1, finalText: "<thi" })
+              options.onProgress?.({ seq: 2, finalText: "<think>Checking the configuration now." })
+              expect(
+                streamDeltas(response)
+                  .map((delta) => delta.content || "")
+                  .join(""),
+              ).toBe("")
+              options.onProgress?.({ seq: 3, finalText: final })
               return bridgeRun(final)
             },
           },
@@ -1974,8 +2024,8 @@ describe("OpenCode 2.2.5 compaction, title, summary, and reasoning handling", ()
       .split("\n\n")
       .filter((chunk) => chunk.startsWith("data: ") && !chunk.includes("[DONE]"))
       .map((chunk) => JSON.parse(chunk.slice(6)).choices?.[0]?.delta || {})
-    expect(deltas.map((d) => d.content || "").join("")).toBe("Checking the configuration now. Done.")
-    expect(deltas.map((d) => d.reasoning_content || "").join("")).toBe("plan")
+    expect(deltas.map((d) => d.content || "").join("")).toBe("Done.")
+    expect(deltas.map((d) => d.reasoning_content || "").join("")).toBe("Checking the configuration now.")
   })
 
   test("incomplete-task recovery returns the recovery attempt's own reasoning", async () => {
@@ -2105,17 +2155,20 @@ describe("OpenCode 2.2.5 compaction, title, summary, and reasoning handling", ()
   })
 
   test.each([
+    { raw: "<think>plan</think>\n\nAnswer.", content: "Answer.", reasoning: "plan" },
+    { raw: "<think>one</think>\n<thinking>two</thinking>Answer.", content: "Answer.", reasoning: "one\n\ntwo" },
     {
-      raw: "<think>Plan.</think>\n    The answer is Paris, the capital of France.",
-      content: "    The answer is Paris, the capital of France.",
-      tools: false,
+      raw: "  <THINKING>Plan.</THINKING>\n    The answer is Paris, the capital of France.",
+      content: "The answer is Paris, the capital of France.",
+      reasoning: "Plan.",
     },
     {
-      raw: 'Inspecting now <think>Plan.</think>\n<invoke name="read"><parameter name="path">a</parameter></invoke>',
+      raw: '<think>Plan.</think>\nInspecting now <invoke name="read"><parameter name="path">a</parameter></invoke>',
       content: "Inspecting now",
+      reasoning: "Plan.",
       tools: true,
     },
-  ])("matches streamed display after a thought (tools=$tools)", async ({ raw, content, tools }) => {
+  ])("matches streamed and non-streamed display for $raw", async ({ raw, content, reasoning, tools }) => {
     const plain = fakeResponse()
     const streamed = fakeResponse()
     const bridge = {
@@ -2124,7 +2177,7 @@ describe("OpenCode 2.2.5 compaction, title, summary, and reasoning handling", ()
         for (let end = 1; end <= raw.length; end++) {
           options.onProgress?.({ seq: end, finalText: raw.slice(0, end) })
         }
-        if (options.onProgress && !tools) {
+        if (options.onProgress && content.length > 24) {
           const live = streamDeltas(streamed)
             .map((delta) => delta.content || "")
             .join("")
@@ -2141,10 +2194,62 @@ describe("OpenCode 2.2.5 compaction, title, summary, and reasoning handling", ()
     })
     const message = JSON.parse(plain.body).choices[0].message
     expect(message.content).toBe(content)
-    expect(message.reasoning_content).toBe("Plan.")
+    expect(message.reasoning_content).toBe(reasoning)
     const deltas = streamDeltas(streamed)
     expect(deltas.map((delta) => delta.content || "").join("")).toBe(message.content)
     expect(deltas.map((delta) => delta.reasoning_content || "").join("")).toBe(message.reasoning_content)
+  })
+
+  test.each([
+    { name: "plain prose", raw: "The answer will include a  deliberate gap between words." },
+    { name: "fenced example", raw: "Here is an example of XML:\n\n§§§xml\n<think>example</think>\n§§§\n\nDone." },
+    { name: "thought after prose", raw: "Hello<think>plan</think> world" },
+    { name: "literal backtick", raw: "Literal backtick: §. <think>plan</think> Use §§code§§ here." },
+    { name: "indented example", raw: "Here is the XML example:\n\n    <think>example</think>\n\nDone." },
+    { name: "HTML div", raw: "<div>This ordinary HTML reply is long enough to stream live.</div>" },
+    { name: "HTML table", raw: "<table><tr><td>This ordinary HTML reply streams live.</td></tr></table>" },
+    {
+      name: "JSON call with preamble",
+      raw: 'Inspecting now {"type":"tool_call","tool":"read","args":{}}',
+      tools: true,
+    },
+    { name: "XML call with preamble", raw: 'Inspecting now <invoke name="read"></invoke>', tools: true },
+  ])("matches dev's content and live deltas for $name", async ({ raw, tools }) => {
+    // These fixtures have no completion marker, so dev's marker cleanup only trims the end.
+    const content = chooseAssistantResponse(raw, {}, []).content?.trimEnd() ?? null
+    const plain = fakeResponse()
+    const streamed = fakeResponse()
+    const request = tools ? toolBody(user("Handle this.")) : body(user("Handle this."))
+    const bridge = {
+      hasSession: () => false,
+      run: async (_prompt, options) => {
+        if (options.onProgress) {
+          const gate = new StreamGate({ sentenceQuarantine: Boolean(tools) })
+          const expectedLive = []
+          for (let end = 1; end <= raw.length; end++) {
+            const frame = raw.slice(0, end)
+            const { delta } = gate.update(frame)
+            if (delta) expectedLive.push(delta)
+            options.onProgress({ seq: end, finalText: frame })
+          }
+          const live = streamDeltas(streamed)
+            .map((delta) => delta.content)
+            .filter(Boolean)
+          expect(live).toEqual(expectedLive)
+          if (raw.startsWith("<")) expect(live.length).toBeGreaterThan(0)
+        }
+        return bridgeRun(raw)
+      },
+    }
+    await withNoRunLogs(async () => {
+      await handleChatCompletions({ headers: {} }, plain, request, { bridge })
+      await handleChatCompletions({ headers: {} }, streamed, { ...request, stream: true }, { bridge })
+    })
+    expect(plain.statusCode).toBe(200)
+    expect(JSON.parse(plain.body).choices[0].message.content).toBe(content)
+    const deltas = streamDeltas(streamed)
+    expect(deltas.map((delta) => delta.content || "").join("")).toBe(content ?? "")
+    expect(deltas.map((delta) => delta.reasoning_content || "").join("")).toBe("")
   })
 
   test.each([false, true])("extracts and deduplicates JSON final reasoning (fenced=%s)", async (fenced) => {
@@ -2244,40 +2349,44 @@ describe("OpenCode 2.2.5 compaction, title, summary, and reasoning handling", ()
     },
   )
 
-  test.each(["", "Here is some background first. "])("keeps an unclosed thought after %j", async (preamble) => {
-    const recovered = "I should respond briefly.\n\nFinal answer: Paris."
-    const final = `${preamble}<think>${recovered}`
-    expect(extractReasoningFromMessage({ content: final })).toEqual({
-      content: preamble + recovered,
-    })
+  test.each(["", "Here is some background first. "])(
+    "keeps the text after an unclosed thought with prefix %j",
+    async (preamble) => {
+      const recovered = "I should respond briefly.\n\nFinal answer: Paris."
+      const final = `${preamble}<think>${recovered}`
+      const visible = preamble ? final : recovered
+      expect(extractReasoningFromMessage({ content: final })).toEqual({
+        content: visible,
+      })
 
-    const response = fakeResponse()
-    await withNoRunLogs(() =>
-      handleChatCompletions(
-        { headers: {} },
-        response,
-        { ...body(user("explain")), stream: true },
-        {
-          bridge: {
-            hasSession: () => false,
-            run: async (_prompt, options) => {
-              for (let seq = 1; seq <= final.length; seq++) {
-                options.onProgress?.({ seq, finalText: final.slice(0, seq), finalThinking: "" })
-              }
-              return bridgeRun(final)
+      const response = fakeResponse()
+      await withNoRunLogs(() =>
+        handleChatCompletions(
+          { headers: {} },
+          response,
+          { ...body(user("explain")), stream: true },
+          {
+            bridge: {
+              hasSession: () => false,
+              run: async (_prompt, options) => {
+                for (let seq = 1; seq <= final.length; seq++) {
+                  options.onProgress?.({ seq, finalText: final.slice(0, seq), finalThinking: "" })
+                }
+                return bridgeRun(final)
+              },
             },
           },
-        },
-      ),
-    )
+        ),
+      )
 
-    const content = response.body
-      .split("\n\n")
-      .filter((chunk) => chunk.startsWith("data: ") && !chunk.includes("[DONE]"))
-      .map((chunk) => JSON.parse(chunk.slice(6)).choices?.[0]?.delta?.content || "")
-      .join("")
-    expect(content).toBe(preamble + recovered)
-  })
+      const content = response.body
+        .split("\n\n")
+        .filter((chunk) => chunk.startsWith("data: ") && !chunk.includes("[DONE]"))
+        .map((chunk) => JSON.parse(chunk.slice(6)).choices?.[0]?.delta?.content || "")
+        .join("")
+      expect(content).toBe(visible)
+    },
+  )
 
   test("sanitizeCompactionSummary drops thoughts after a tool call and before an unclosed thought", () => {
     const tag = (name, attrs = "") => "<" + name + attrs + ">"
@@ -2296,6 +2405,9 @@ describe("OpenCode 2.2.5 compaction, title, summary, and reasoning handling", ()
     expect(
       sanitizeCompactionSummary("<think>secret plan</think>\n## Objective\n- Ship the fix\n<think>trailing note"),
     ).toBe("## Objective\n- Ship the fix\ntrailing note")
+    expect(sanitizeCompactionSummary("## Objective\n</thinking>- Ship the fix\n<THINKING>Keep this line.")).toBe(
+      "## Objective\n- Ship the fix\nKeep this line.",
+    )
   })
 })
 

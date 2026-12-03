@@ -300,11 +300,9 @@ export async function handleChatCompletions(request, response, body, { bridge = 
                   writeReasoningDelta(response, streamBase, `\n\n${frame.finalThinking}`)
                 }
               }
-              if (typeof frame.finalText !== "string" || !frame.finalText || streamSession.state === "suppressed")
-                return
-              const live = splitThinking(frame.finalText)
-              if (live.open || live.partial || live.ambiguous || !live.content) return
-              const { delta } = streamSession.update(live.content.trimEnd())
+              const live = typeof frame.finalText === "string" ? splitThinking(frame.finalText) : undefined
+              if (live?.pending) return
+              const { delta } = streamSession.update(live?.content ?? frame.finalText)
               if (!delta) return
               attempt.streamed = true
               writeContentDelta(response, streamBase, delta)
@@ -522,11 +520,11 @@ export async function handleChatCompletions(request, response, body, { bridge = 
           tool_calls: undefined,
           finish_reason: "stop",
         }
-      : stripTaskCompleteMarker(
-          extractReasoningFromMessage(
+      : extractReasoningFromMessage(
+          stripTaskCompleteMarker(
             chooseAssistantResponse(finalText, toolCallParts, alternateAssistantTexts(o1CodeRun)),
-            finalThinking,
           ),
+          finalThinking,
         )
     if (!isCompaction) {
       normalizeToolCallArguments(normalized.tool_calls, body.tools)
@@ -737,7 +735,7 @@ export function shouldRecoverMissingRequiredToolCall(body, run, { isCompaction =
   if (normalized?.tool_calls?.length) return false
   if (!activeTurnHasToolProgress(body)) return true
   if (!commentaryPhaseEnabled(body)) return false
-  return hasExplicitIncompleteTaskClaim(extractReasoningFromMessage(normalized)?.content, { forwardLooking: true })
+  return hasExplicitIncompleteTaskClaim(normalized?.content, { forwardLooking: true })
 }
 
 function requiredToolNotCalledError() {
@@ -754,7 +752,7 @@ export function shouldRecoverIncompleteTask(body, run, { isCompaction = false } 
   const toolCallParts = run?.response?.toolCallParts || run?.toolCallParts || {}
   const normalized = chooseAssistantResponse(finalText, toolCallParts, alternateAssistantTexts(run))
   if (normalized?.tool_calls?.length) return false
-  const content = extractReasoningFromMessage(normalized)?.content || ""
+  const content = normalized?.content || ""
   return (
     !hasTaskCompleteMarker(content) ||
     hasExplicitIncompleteTaskClaim(content, { forwardLooking: commentaryPhaseEnabled(body) })
@@ -890,9 +888,6 @@ function createStreamSession({ sentenceQuarantine = false } = {}) {
     // trailing diff to flush at finalize. The emitted-char cursor stays inside the gate.
     trailingDiff(finalContent) {
       return gate.trailingDiff(finalContent)
-    },
-    get state() {
-      return gate.state
     },
   }
 }
@@ -1088,61 +1083,27 @@ export function isSummaryRequest(body) {
   )
 }
 
-// Split display text, preserving code and the text after an unclosed thought tag.
+// Only a leading thought belongs to reasoning. Everything after the first prose is literal.
 function splitThinking(text) {
-  const value = String(text || "")
   const thoughts = []
-  const scan = /^[ \t]{0,3}(`{3,}|~{3,})|(`+)|<(think|thinking)>/gim
-  const blankLine = /\n[ \t]*\r?\n/
-  let content = ""
-  let cursor = 0
-  let looseTick = -1
-  let ambiguous = false
-  let match
-  while ((match = scan.exec(value)) !== null) {
-    if (match[1]) {
-      const fence = new RegExp(`^[ \\t]{0,3}${match[1][0]}{${match[1].length},}[ \\t]*\\r?$`, "gm")
-      fence.lastIndex = scan.lastIndex
-      const close = fence.exec(value)
-      // An unclosed fence runs to the end of the text.
-      if (!close)
-        return {
-          content: content + value.slice(cursor),
-          thoughts,
-          open: false,
-          partial: false,
-          ambiguous,
-        }
-      scan.lastIndex = close.index + close[0].length
-      continue
+  let rest = text.trimStart()
+  while (true) {
+    const opening = /^<(think|thinking)>/i.exec(rest)
+    if (!opening) {
+      const pending =
+        rest.length < "<thinking>".length && ["<think>", "<thinking>"].some((tag) => tag.startsWith(rest.toLowerCase()))
+      return { content: thoughts.length ? rest : text, thoughts, pending }
     }
-    if (match[2]) {
-      const close = new RegExp("(?<!`)" + match[2] + "(?!`)", "g")
-      close.lastIndex = scan.lastIndex
-      const end = close.exec(value)
-      // A code span cannot cross a blank line; an unmatched backtick run is literal text.
-      if (end && !blankLine.test(value.slice(scan.lastIndex, end.index))) scan.lastIndex = end.index + match[2].length
-      else looseTick = match.index
-      continue
+
+    const body = rest.slice(opening[0].length)
+    const close = new RegExp("</" + opening[1] + ">", "i").exec(body)
+    if (!close) {
+      const prefix = thoughts.length ? "" : text.slice(0, text.length - rest.length)
+      return { content: prefix + body, thoughts, pending: true }
     }
-    if (looseTick >= 0 && !blankLine.test(value.slice(looseTick, match.index))) ambiguous = true
-    const end = new RegExp("</" + match[3] + ">[ \\t]*(?:\\r?\\n)*", "gi")
-    end.lastIndex = scan.lastIndex
-    const close = end.exec(value)
-    content += value.slice(cursor, match.index)
-    if (!close)
-      return { content: content + value.slice(scan.lastIndex), thoughts, open: true, partial: false, ambiguous }
-    thoughts.push(value.slice(scan.lastIndex, close.index))
-    cursor = end.lastIndex
-    scan.lastIndex = cursor
-  }
-  const rest = value.slice(cursor)
-  return {
-    content: content + rest,
-    thoughts,
-    open: false,
-    partial: /<(?:t(?:h(?:i(?:n(?:k(?:i(?:n(?:g)?)?)?)?)?)?)?)?$/i.test(rest),
-    ambiguous,
+
+    thoughts.push(body.slice(0, close.index))
+    rest = body.slice(close.index + close[0].length).trimStart()
   }
 }
 
@@ -1174,9 +1135,8 @@ export function extractReasoningFromMessage(message, wireThinking = "") {
 export function sanitizeCompactionSummary(finalText) {
   let text = typeof finalText === "string" ? finalText : ""
 
-  // Drop inline thinking/reasoning blocks if emitted in text. An unclosed block is kept rather than
-  // discarding the rest of the summary; any tool call it quotes is stripped below.
-  text = splitThinking(text).content
+  // Remove closed thoughts anywhere in a summary, and keep the text after an unmatched tag.
+  text = text.replace(/<(think|thinking)>[\s\S]*?<\/\1>/gi, "").replace(/<\/?(?:think|thinking)>/gi, "")
   // Drop fenced blocks that wrap tool-call XML (so no empty code fence remains).
   text = text.replace(/\x60{3}[a-zA-Z]*\s*<function_calls>[\s\S]*?<\/function_calls>\s*\x60{3}/gi, "")
   // Drop complete Anthropic-style tool-call XML blocks.
