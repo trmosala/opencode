@@ -1,7 +1,5 @@
 import { looksLikeIncompleteAnthropicToolCall } from "./anthropicToolFormat.mjs"
 
-export const INVOKE_PATTERN = /<invoke\b([^>]*)>([\s\S]*?)<\/invoke>/gi
-
 export function chooseAssistantResponse(finalText, toolCallParts, alternateAssistantTexts = []) {
   const fromText = normalizeAssistantMessage(finalText)
   const fromParts = normalizeFromToolCallParts(toolCallParts)
@@ -50,34 +48,25 @@ export function normalizeFromToolCallParts(toolCallParts) {
 
 export function normalizeAssistantMessage(content) {
   const unwrappedContent = unwrapSingleCodeFence(content)
-  const final = parseJsonFinalAnswer(unwrappedContent)
-  if (final !== undefined) {
-    return { content: final, tool_calls: undefined, finish_reason: "stop" }
-  }
-
-  const jsonSpans = jsonToolCallSpans(unwrappedContent)
-  const fences = unwrappedContent === content ? codeFencedSpans(content, jsonSpans) : []
-  const extractionContent = removeSpans(unwrappedContent, fences)
-  const firstJsonCall = jsonSpans.find((span) => !spanAt(fences, span.start))
-  const jsonPreamble = firstJsonCall ? jsonToolPreamble(unwrappedContent.slice(0, firstJsonCall.start)) || null : null
+  const extractionContent = unwrappedContent === content ? removeCodeFencedBlocks(content) : unwrappedContent
 
   // A real XML tool call is emitted bare (the system prompt forbids fencing it), so parse it from
   // the RAW text starting at the first UNFENCED <function_calls>/<invoke>. This keeps code fences
-  // INSIDE a parameter value intact — stripping them decapitates the
+  // INSIDE a parameter value intact — stripping them (removeCodeFencedBlocks) decapitates the
   // closing </parameter> when the model writes a markdown/code file, dropping the `content` arg.
   // A fenced *example* has its marker inside a fence, so it isn't found here and stays inert.
   let xmlCalls = null
   let xmlPreamble = null
   let incompleteXml = false
   if (unwrappedContent !== content) {
-    xmlCalls = parseAnthropicXmlToolCalls(unwrappedContent, { jsonSpans })
+    xmlCalls = parseAnthropicXmlToolCalls(unwrappedContent)
   } else {
-    const start = unfencedToolCallStart(content, fences, jsonSpans)
+    const start = unfencedToolCallStart(content)
     if (start >= 0) {
-      xmlCalls = parseAnthropicXmlToolCalls(content, { start, jsonSpans })
-      xmlPreamble =
-        firstJsonCall && firstJsonCall.start < start ? jsonPreamble : content.slice(0, start).trimEnd() || null
-      incompleteXml = !xmlCalls && looksLikeIncompleteAnthropicToolCall(content.slice(start))
+      const xmlContent = content.slice(start)
+      xmlCalls = parseAnthropicXmlToolCalls(xmlContent)
+      xmlPreamble = content.slice(0, start).trimEnd() || null
+      incompleteXml = !xmlCalls && looksLikeIncompleteAnthropicToolCall(xmlContent)
     }
   }
 
@@ -107,7 +96,7 @@ export function normalizeAssistantMessage(content) {
 
   if (jsonToolCalls?.length) {
     return {
-      content: jsonPreamble,
+      content: null,
       tool_calls: toolCallsFromJsonCalls(dedupeToolCalls(jsonToolCalls)),
       finish_reason: "tool_calls",
     }
@@ -119,7 +108,7 @@ export function normalizeAssistantMessage(content) {
 
   if (arrayToolCalls?.length) {
     return {
-      content: jsonPreamble,
+      content: null,
       tool_calls: toolCallsFromJsonCalls(dedupeToolCalls(arrayToolCalls)),
       finish_reason: "tool_calls",
     }
@@ -129,7 +118,7 @@ export function normalizeAssistantMessage(content) {
 
   if (leadingJsonToolCall) {
     return {
-      content: jsonPreamble,
+      content: null,
       tool_calls: toolCallsFromJsonCalls([leadingJsonToolCall]),
       finish_reason: "tool_calls",
     }
@@ -139,7 +128,7 @@ export function normalizeAssistantMessage(content) {
 
   if (embeddedJsonToolCalls?.length) {
     return {
-      content: jsonPreamble,
+      content: null,
       tool_calls: toolCallsFromJsonCalls(dedupeToolCalls(embeddedJsonToolCalls)),
       finish_reason: "tool_calls",
     }
@@ -155,9 +144,17 @@ export function normalizeAssistantMessage(content) {
     }
   }
 
-  if (isTypedToolCall(parsed)) {
+  if (parsed.type === "final") {
     return {
-      content: jsonPreamble,
+      content: parsed.message || "",
+      tool_calls: undefined,
+      finish_reason: "stop",
+    }
+  }
+
+  if (parsed.type === "tool_call" && parsed.tool) {
+    return {
+      content: null,
       tool_calls: [
         {
           id: parsed.id || `call_${crypto.randomUUID().replace(/-/g, "")}`,
@@ -193,29 +190,44 @@ function withPreamble(message, content) {
 // -1. Fences are paired left-to-right (open/close); a real bare tool call's marker precedes any
 // fences in its own parameter values, so it reads as unfenced, while a fenced example's marker sits
 // inside a span and is skipped.
-function unfencedToolCallStart(content, fences, jsonSpans) {
-  if (typeof content !== "string") return -1
-  for (const match of content.matchAll(/<function_calls\b|<invoke\b/g)) {
-    if (!spanAt(fences, match.index) && !spanAt(jsonSpans, match.index)) return match.index
+function unfencedToolCallStart(content) {
+  if (typeof content !== "string") {
+    return -1
   }
+
+  const ticks = []
+  const fence = /```/g
+  let f
+  while ((f = fence.exec(content)) !== null) {
+    ticks.push(f.index)
+  }
+
+  const spans = []
+  for (let i = 0; i + 1 < ticks.length; i += 2) {
+    spans.push([ticks[i], ticks[i + 1] + 3])
+  }
+
+  const marker = /<function_calls\b|<invoke\b/g
+  let m
+  while ((m = marker.exec(content)) !== null) {
+    if (!spans.some(([start, end]) => m.index >= start && m.index < end)) {
+      return m.index
+    }
+  }
+
   return -1
 }
 
-export function parseAnthropicXmlToolCalls(content, { start = 0, jsonSpans = [] } = {}) {
+export function parseAnthropicXmlToolCalls(content) {
   if (typeof content !== "string" || !content.includes("<invoke")) {
     return null
   }
 
   const calls = []
-  const invoke = new RegExp(INVOKE_PATTERN)
-  invoke.lastIndex = start
+  const invokeRegex = /<invoke\b([^>]*)>([\s\S]*?)<\/invoke>/gi
   let match
-  while ((match = invoke.exec(content)) !== null) {
-    const json = spanAt(jsonSpans, match.index)
-    if (json) {
-      invoke.lastIndex = json.end
-      continue
-    }
+
+  while ((match = invokeRegex.exec(content)) !== null) {
     const attributes = parseXmlAttributes(match[1])
     const name = attributes.name
     if (!name) continue
@@ -353,29 +365,12 @@ function unwrapSingleCodeFence(content) {
   return match ? match[1] : content
 }
 
-function spanAt(spans, index) {
-  return spans.find((span) => span.start <= index && index < span.end)
-}
-
-function codeFencedSpans(content, jsonSpans) {
-  if (typeof content !== "string") return []
-  const ticks = [...content.matchAll(/```/g)].filter((tick) => !spanAt(jsonSpans, tick.index))
-  const spans = []
-  for (let i = 0; i + 1 < ticks.length; i += 2) {
-    spans.push({ start: ticks[i].index, end: ticks[i + 1].index + 3 })
+function removeCodeFencedBlocks(content) {
+  if (typeof content !== "string") {
+    return content
   }
-  return spans
-}
 
-function removeSpans(content, spans) {
-  if (!spans.length) return content
-  let text = ""
-  let cursor = 0
-  for (const span of spans) {
-    text += content.slice(cursor, span.start)
-    cursor = span.end
-  }
-  return text + content.slice(cursor)
+  return content.replace(/```[\s\S]*?```/g, "")
 }
 
 function parseStrictJson(content) {
@@ -394,85 +389,6 @@ function parseStrictJson(content) {
   } catch {
     return null
   }
-}
-
-function isTypedToolCall(value) {
-  return value?.type === "tool_call" && Boolean(value.tool)
-}
-
-function delegatedAgentName(value) {
-  return value?.type !== "tool_call" && value?.type !== "final" && typeof value?.name === "string"
-    ? value.name.trim()
-    : ""
-}
-
-export function parseJsonFinalAnswer(content) {
-  const parsed = parseStrictJson(content)
-  return parsed?.type === "final" ? parsed.message || "" : undefined
-}
-
-export function jsonToolPreamble(prefix) {
-  return prefix.replace(/\[\s*$/, "").trimEnd()
-}
-
-export function isJsonToolCall(content) {
-  if (content.startsWith("[")) return Boolean(parseToolCallArray(content))
-  if (isTypedToolCall(parseStrictJson(content))) return true
-  try {
-    return Boolean(delegatedAgentName(JSON.parse(content)))
-  } catch {
-    return false
-  }
-}
-
-// Return undefined for a prose brace and -1 for an unfinished object.
-export function jsonCandidateEnd(content, start) {
-  const prefix = /\s*(?:"|\}|$)/y
-  prefix.lastIndex = start + 1
-  if (!prefix.test(content)) return undefined
-
-  let depth = 1
-  let inString = false
-  for (let index = start + 1; index < content.length; index++) {
-    const char = content[index]
-    if (inString) {
-      if (char === "\\") index++
-      else if (char === '"') inString = false
-      continue
-    }
-    if (char === '"') inString = true
-    else if (char === "{") depth++
-    else if (char === "}" && --depth === 0) return index + 1
-  }
-  return -1
-}
-
-function jsonToolCallSpans(content) {
-  if (typeof content !== "string" || !content.includes("{")) return []
-  const spans = []
-  const open = /\{/g
-  let match
-  while ((match = open.exec(content)) !== null) {
-    const start = match.index
-    const end = jsonCandidateEnd(content, start)
-    if (end === undefined) continue
-    if (end < 0) break
-    if (isJsonToolCall(content.slice(start, end))) spans.push({ start, end })
-    open.lastIndex = end
-  }
-  return spans
-}
-
-export function stripToolCallMarkup(content) {
-  if (!content) return content
-  const objects = jsonToolCallSpans(content)
-  const arrays = extractJsonArraysWithPositions(content).filter(
-    (span) => !spanAt(objects, span.start) && isJsonToolCall(span.text),
-  )
-  const spans = [...arrays, ...objects.filter((span) => !spanAt(arrays, span.start))].sort((a, b) => a.start - b.start)
-  return removeSpans(content, spans)
-    .replace(INVOKE_PATTERN, "")
-    .replace(/<function_calls\b[^>]*>[\s\S]*?<\/function_calls>/gi, "")
 }
 
 function parseJsonWithRawWindowsPathRepair(content) {
@@ -551,9 +467,9 @@ function parseDelegatedAgentJson(content) {
   for (const candidate of extractJsonObjects(content).reverse()) {
     try {
       const parsed = JSON.parse(candidate)
-      const name = delegatedAgentName(parsed)
+      const name = typeof parsed?.name === "string" ? parsed.name.trim() : ""
 
-      if (!name) {
+      if (!name || parsed?.type === "tool_call") {
         continue
       }
 
@@ -633,14 +549,10 @@ function parseTrailingToolCallArray(content) {
     return null
   }
 
-  return parseToolCallArray(last.text)
-}
-
-function parseToolCallArray(text) {
   let parsed
 
   try {
-    parsed = parseJsonWithRawWindowsPathRepair(text)
+    parsed = parseJsonWithRawWindowsPathRepair(last.text)
   } catch {
     return null
   }
@@ -649,7 +561,7 @@ function parseToolCallArray(text) {
     return null
   }
 
-  if (!parsed.every(isTypedToolCall)) {
+  if (!parsed.every((call) => call?.type === "tool_call" && call.tool)) {
     return null
   }
 
@@ -681,7 +593,7 @@ function parseTrailingToolCallJsons(content) {
       break
     }
 
-    if (!isTypedToolCall(parsed)) {
+    if (!(parsed?.type === "tool_call" && parsed.tool)) {
       break
     }
 
@@ -712,7 +624,7 @@ function parseLeadingToolCallJson(content) {
   try {
     const parsed = parseJsonWithRawWindowsPathRepair(firstObject.text)
 
-    return isTypedToolCall(parsed) ? parsed : null
+    return parsed?.type === "tool_call" && parsed.tool ? parsed : null
   } catch {
     return null
   }
@@ -740,7 +652,7 @@ function parseEmbeddedToolCallJsons(content) {
       continue
     }
 
-    if (isTypedToolCall(parsed)) {
+    if (parsed?.type === "tool_call" && parsed.tool) {
       calls.push(parsed)
     }
   }

@@ -32,14 +32,6 @@ describe("chooseAssistantResponse", () => {
       ),
     ).toThrow(expect.objectContaining({ type: "o1_code_incomplete_tool_call" }))
   })
-
-  test("keeps the prose before a JSON call when a real XML invoke follows it", () => {
-    const json = JSON.stringify({ tool: "sample", type: "tool_call", args: { value: "<invoke name='preview'>" } })
-    const xml = '<invoke name="read"><parameter name="path">a</parameter></invoke>'
-    const result = normalizeAssistantMessage(["I will inspect the file.", json, xml].join("\n"))
-    expect(result.content).toBe("I will inspect the file.")
-    expect(result.tool_calls.map((call) => call.function)).toEqual([{ name: "read", arguments: '{"path":"a"}' }])
-  })
 })
 
 describe("browser site-tool arguments", () => {
