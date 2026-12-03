@@ -104,9 +104,9 @@ export function normalizeAssistantMessage(content) {
 
   // A model may emit several calls as one trailing JSON array ([{...},{...}]) rather than
   // back-to-back objects; accept that shape too.
-  const arrayToolCalls = parseTrailingToolCallArray(extractionContent)
+  const arrayToolCalls = parseTrailingJsonArray(extractionContent, parseJsonWithRawWindowsPathRepair)
 
-  if (arrayToolCalls?.length) {
+  if (arrayToolCalls?.every((call) => call?.type === "tool_call" && call.tool)) {
     return {
       content: null,
       tool_calls: toolCallsFromJsonCalls(dedupeToolCalls(arrayToolCalls)),
@@ -130,6 +130,16 @@ export function normalizeAssistantMessage(content) {
     return {
       content: null,
       tool_calls: toolCallsFromJsonCalls(dedupeToolCalls(embeddedJsonToolCalls)),
+      finish_reason: "tool_calls",
+    }
+  }
+
+  const delegatedCalls = parseTrailingJsonArray(extractionContent, JSON.parse)?.map(delegatedAgentCall)
+
+  if (delegatedCalls?.every(Boolean)) {
+    return {
+      content: null,
+      tool_calls: toolCallsFromJsonCalls(delegatedCalls),
       finish_reason: "tool_calls",
     }
   }
@@ -466,40 +476,36 @@ function parseDelegatedAgentJson(content) {
 
   for (const candidate of extractJsonObjects(content).reverse()) {
     try {
-      const parsed = JSON.parse(candidate)
-      const name = typeof parsed?.name === "string" ? parsed.name.trim() : ""
-
-      if (!name || parsed?.type === "tool_call") {
-        continue
-      }
-
-      const args = { ...parsed }
-      delete args.name
-
-      if (isSubagentName(name) && typeof args.prompt === "string") {
-        return {
-          type: "tool_call",
-          tool: "task",
-          args: {
-            subagent_type: name.toLowerCase(),
-            prompt: args.prompt,
-            description:
-              typeof args.description === "string" ? args.description : summarizeTaskDescription(args.prompt),
-          },
-        }
-      }
-
-      return {
-        type: "tool_call",
-        tool: name,
-        args,
-      }
+      const call = delegatedAgentCall(JSON.parse(candidate))
+      if (call) return call
     } catch {
       continue
     }
   }
 
   return null
+}
+
+function delegatedAgentCall(parsed) {
+  const name = typeof parsed?.name === "string" ? parsed.name.trim() : ""
+  if (!name || parsed?.type === "tool_call") return null
+
+  const args = { ...parsed }
+  delete args.name
+
+  if (isSubagentName(name) && typeof args.prompt === "string") {
+    return {
+      type: "tool_call",
+      tool: "task",
+      args: {
+        subagent_type: name.toLowerCase(),
+        prompt: args.prompt,
+        description: typeof args.description === "string" ? args.description : summarizeTaskDescription(args.prompt),
+      },
+    }
+  }
+
+  return { type: "tool_call", tool: name, args }
 }
 
 function isSubagentName(name) {
@@ -530,10 +536,8 @@ function toolCallsFromJsonCalls(calls) {
   }))
 }
 
-// Accept a trailing JSON array whose elements are all tool_call objects, e.g.
-// [{"type":"tool_call","tool":"a","args":{}},{"type":"tool_call","tool":"b","args":{}}].
-function parseTrailingToolCallArray(content) {
-  if (typeof content !== "string") {
+function parseTrailingJsonArray(content, parse) {
+  if (typeof content !== "string" || !content.trimEnd().endsWith("]")) {
     return null
   }
 
@@ -549,23 +553,12 @@ function parseTrailingToolCallArray(content) {
     return null
   }
 
-  let parsed
-
   try {
-    parsed = parseJsonWithRawWindowsPathRepair(last.text)
+    const parsed = parse(last.text)
+    return Array.isArray(parsed) && parsed.length > 0 ? parsed : null
   } catch {
     return null
   }
-
-  if (!Array.isArray(parsed) || parsed.length === 0) {
-    return null
-  }
-
-  if (!parsed.every((call) => call?.type === "tool_call" && call.tool)) {
-    return null
-  }
-
-  return parsed
 }
 
 function parseTrailingToolCallJsons(content) {
@@ -580,7 +573,8 @@ function parseTrailingToolCallJsons(content) {
   for (let index = objects.length - 1; index >= 0; index -= 1) {
     const candidate = objects[index]
 
-    if (content.slice(candidate.end, cursor).trim()) {
+    const gap = content.slice(candidate.end, cursor)
+    if (calls.length ? /[^\s,]/.test(gap) : gap.trim()) {
       break
     }
 

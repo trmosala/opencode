@@ -47,3 +47,44 @@ describe("browser site-tool arguments", () => {
     expect(JSON.parse(other.tool_calls[0].function.arguments).arguments).toEqual(JSON.parse(json))
   })
 })
+
+describe("JSON tool-call batches", () => {
+  test("keeps both typed calls in a truncated array", () => {
+    const response = normalizeAssistantMessage(
+      '[{"type":"tool_call","tool":"read","args":{"path":"A"}},{"type":"tool_call","tool":"write","args":{"path":"B","content":"test"}}',
+    )
+    expect(response.tool_calls.map((call) => call.function)).toEqual([
+      { name: "read", arguments: '{"path":"A"}' },
+      { name: "write", arguments: '{"path":"B","content":"test"}' },
+    ])
+  })
+
+  test("keeps every delegated call in a trailing array", () => {
+    const response = normalizeAssistantMessage(
+      '[{"name":"read","filePath":"A"},{"name":"write","filePath":"B","content":"test"}]',
+    )
+    expect(response.tool_calls.map((call) => call.function)).toEqual([
+      { name: "read", arguments: '{"filePath":"A"}' },
+      { name: "write", arguments: '{"filePath":"B","content":"test"}' },
+    ])
+  })
+
+  test.each([
+    '[{"name":"Explore","prompt":"Find the tests","description":"Locate tests"}]',
+    '{"name":"Explore","prompt":"Find the tests","description":"Locate tests"}',
+    'I will delegate. {"name":"Explore","prompt":"Find the tests","description":"Locate tests"} Then I will review.',
+  ])("maps a delegated subagent to task in %s", (raw) => {
+    const response = normalizeAssistantMessage(raw)
+    expect(response.tool_calls.map((call) => call.function)).toEqual([
+      { name: "task", arguments: '{"subagent_type":"explore","prompt":"Find the tests","description":"Locate tests"}' },
+    ])
+  })
+
+  test.each([
+    '[{"name":"read","filePath":"A"},{"name":"write","filePath":"B"}] then more prose',
+    '[null,{"name":"read","filePath":"A"},{"name":"write","filePath":"B"}]',
+  ])("keeps the single delegated-call fallback for %s", (raw) => {
+    const response = normalizeAssistantMessage(raw)
+    expect(response.tool_calls.map((call) => call.function)).toEqual([{ name: "write", arguments: '{"filePath":"B"}' }])
+  })
+})
