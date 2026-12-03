@@ -3,6 +3,8 @@ import { mkdtemp, readdir, rm } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { MODEL_PROFILES } from "./modelProfiles.mjs"
+import { CM_TASK_COMPLETE_PROTOCOL } from "./protocol.mjs"
+import { writeChatCompletionBody } from "./streamAdapter.mjs"
 import { StreamGate } from "./streamGate.mjs"
 import { chooseAssistantResponse } from "./toolCallNormalizer.mjs"
 
@@ -793,7 +795,7 @@ describe("required tool-call recovery", () => {
     ["JSON", "XML"].flatMap((format) =>
       ["one frame", "two frames", "character frames"].map((frames) => ({ format, frames })),
     ),
-  )("keeps the dev $format preamble behavior in $frames", async ({ format, frames }) => {
+  )("streams the $format preamble once in $frames", async ({ format, frames }) => {
     const preamble = "I will inspect the document. I will check its title. "
     const call =
       format === "JSON"
@@ -815,22 +817,138 @@ describe("required tool-call recovery", () => {
         const live = streamDeltas(response)
           .map((delta) => delta.content || "")
           .join("")
-        expect(live).toBe(preamble)
+        expect(live).toBe(format === "XML" ? preamble.trimEnd() : preamble)
         return bridgeRun(text)
       },
     }
     const request = { ...toolBody(user("Handle this.")), stream: true }
     await withNoRunLogs(() => handleChatCompletions({ headers: {} }, response, request, { bridge }))
     const deltas = streamDeltas(response)
-    expect(deltas.map((delta) => delta.content || "").join("")).toBe(
-      preamble + (format === "XML" ? preamble.trimEnd() : ""),
-    )
+    expect(deltas.map((delta) => delta.content || "").join("")).toBe(format === "XML" ? preamble.trimEnd() : preamble)
     expect(
       deltas
         .flatMap((delta) => delta.tool_calls ?? [])
         .map((call) => call.function.name)
         .filter(Boolean),
     ).toEqual(["sample"])
+  })
+
+  test("matches the non-streamed XML preamble and call across frame splits", async () => {
+    const preamble = "I found the file. I will read it now."
+    const raw =
+      preamble +
+      '\n<function_calls>\n<invoke name="read">\n<parameter name="filePath">b.md</parameter>\n</invoke>\n</function_calls>'
+    const request = toolBody(user("Read the file."))
+    const plain = fakeResponse()
+    const bridge = {
+      hasSession: () => false,
+      run: async () => bridgeRun(raw),
+    }
+
+    await withNoRunLogs(() => handleChatCompletions({ headers: {} }, plain, request, { bridge }))
+    const message = JSON.parse(plain.body).choices[0].message
+    expect(message.content).toBe(preamble)
+    expect(message.tool_calls.map((call) => call.function)).toEqual([
+      { name: "read", arguments: '{"filePath":"b.md"}' },
+    ])
+
+    for (const ends of [
+      Array.from({ length: raw.length }, (_, index) => index + 1),
+      [preamble.length + 1, raw.length],
+      [raw.length],
+    ]) {
+      const response = fakeResponse()
+      await withNoRunLogs(() =>
+        handleChatCompletions(
+          { headers: {} },
+          response,
+          { ...request, stream: true },
+          {
+            bridge: {
+              ...bridge,
+              run: async (_prompt, options) => {
+                for (const end of ends) options.onProgress({ seq: end, finalText: raw.slice(0, end) })
+                return bridgeRun(raw)
+              },
+            },
+          },
+        ),
+      )
+      expect(
+        streamDeltas(response)
+          .map((delta) => delta.content || "")
+          .join(""),
+      ).toBe(message.content)
+      expect(streamedToolCalls(response).map((call) => call.function)).toEqual(
+        message.tool_calls.map((call) => call.function),
+      )
+    }
+  })
+
+  test("keeps a rewritten recorder tool-call preamble intact across frame splits", async () => {
+    const live = "I found the file. I will read it now."
+    const final = "Opening README. Reading the introduction."
+    const recorded = { id: "recorded", name: "read", arguments: '{"filePath":"README.md"}' }
+
+    for (const ends of [[live.length], Array.from({ length: live.length }, (_, index) => index + 1)]) {
+      const response = fakeResponse()
+      const bridge = {
+        hasSession: () => false,
+        run: async (_prompt, options) => {
+          for (const end of ends) options.onProgress({ seq: end, finalText: live.slice(0, end) })
+          return bridgeRun(final, { toolCallParts: { recorded } })
+        },
+      }
+      const request = { ...toolBody(user("Read the file.")), stream: true }
+      await withNoRunLogs(() => handleChatCompletions({ headers: {} }, response, request, { bridge }))
+
+      expect(
+        streamDeltas(response)
+          .map((delta) => delta.content || "")
+          .join(""),
+      ).toBe("I found the file. Opening README. Reading the introduction.")
+      expect(streamedToolCalls(response)).toEqual([
+        { id: recorded.id, type: "function", function: { name: recorded.name, arguments: recorded.arguments } },
+      ])
+    }
+  })
+
+  test("keeps the live separator before a rewritten tool-call preamble", async () => {
+    const preamble = "Reading the current document\n\n"
+    const live = preamble + '<invoke name="read"></invoke>'
+    const recorded = { id: "recorded", name: "read", arguments: "{}" }
+    const frames = {
+      whole: [live.length],
+      split: [preamble.length, live.length],
+      characters: Array.from({ length: live.length }, (_, index) => index + 1),
+    }
+
+    for (const quarantine of [false, true]) {
+      const request = (quarantine ? toolBody : body)(user("Read the file."))
+      for (const [pattern, ends] of Object.entries(frames)) {
+        const response = fakeResponse()
+        const bridge = {
+          hasSession: () => false,
+          run: async (_prompt, options) => {
+            for (const end of ends) options.onProgress({ seq: end, finalText: live.slice(0, end) })
+            return bridgeRun("Opening README.", { toolCallParts: { recorded } })
+          },
+        }
+        await withNoRunLogs(() =>
+          handleChatCompletions({ headers: {} }, response, { ...request, stream: true }, { bridge }),
+        )
+
+        expect(
+          streamDeltas(response)
+            .map((delta) => delta.content || "")
+            .join(""),
+          pattern + ", quarantine=" + quarantine,
+        ).toBe("Reading the current document\n\nOpening README.")
+        expect(streamedToolCalls(response)).toEqual([
+          { id: recorded.id, type: "function", function: { name: recorded.name, arguments: recorded.arguments } },
+        ])
+      }
+    }
   })
 
   test("returns a typed error when the bounded replay also omits the required tool call", async () => {
@@ -1890,19 +2008,20 @@ describe("OpenCode 2.2.5 compaction, title, summary, and reasoning handling", ()
   })
 
   test.each([
-    { raw: "    # Heading", plain: "    # Heading", streamed: "# Heading" },
+    { raw: "    # Heading", plain: "    # Heading" },
+    { raw: "<think>plan</think>\n    # Heading", plain: "    # Heading" },
     {
       raw: "<think>plan</think>\n\n    line one\n    line two",
       plain: "    line one\n    line two",
-      streamed: "    line one\n    line two",
     },
-  ])("keeps the expected indentation when $raw is too short to stream live", async ({ raw, plain, streamed }) => {
-    for (const stream of [false, true]) {
+  ])("keeps indentation when $raw is too short to stream live", async ({ raw, plain }) => {
+    for (const frames of [[], [raw.length], Array.from({ length: raw.length }, (_, index) => index + 1)]) {
+      const stream = frames.length > 0
       const response = fakeResponse()
       const bridge = {
         hasSession: () => false,
         run: async (_prompt, options) => {
-          for (let seq = 1; seq <= raw.length; seq++) options.onProgress?.({ seq, finalText: raw.slice(0, seq) })
+          for (const seq of frames) options.onProgress({ seq, finalText: raw.slice(0, seq) })
           if (stream) expect(streamDeltas(response).filter((delta) => delta.content)).toEqual([])
           return bridgeRun(raw)
         },
@@ -1916,7 +2035,59 @@ describe("OpenCode 2.2.5 compaction, title, summary, and reasoning handling", ()
             .map((delta) => delta.content || "")
             .join("")
         : JSON.parse(response.body).choices[0].message.content
-      expect(content).toBe(stream ? streamed : plain)
+      expect(content).toBe(plain)
+    }
+  })
+
+  test("keeps whitespace in whole-body SSE content, reasoning and tool arguments", () => {
+    const options = { id: "test", model: "test", created: 0, finishReason: "stop" }
+
+    for (const content of [" \t\n", "    # Heading"]) {
+      const response = fakeResponse()
+      writeChatCompletionBody(response, { ...options, content, reasoning_content: "\tPlan the work." })
+      const deltas = streamDeltas(response)
+      expect(deltas.map((delta) => delta.content).filter(Boolean)).toEqual(
+        content.trim() ? ["    # ", "Heading"] : [content],
+      )
+      expect(deltas.map((delta) => delta.reasoning_content || "").join("")).toBe("\tPlan the work.")
+    }
+
+    const response = fakeResponse()
+    const tool_calls = [{ id: "read", type: "function", function: { name: "read", arguments: ' \t{"path": "A"}\n' } }]
+    writeChatCompletionBody(response, { ...options, tool_calls, finishReason: "tool_calls" })
+    expect(streamedToolCalls(response)).toEqual(tool_calls)
+  })
+
+  test.each([
+    { suffix: "\n" + CM_TASK_COMPLETE_PROTOCOL, display: "" },
+    { suffix: "\r\n" + CM_TASK_COMPLETE_PROTOCOL + " \n\t", display: "" },
+    {
+      suffix: "\n" + CM_TASK_COMPLETE_PROTOCOL + " is the completion marker.",
+      display: "\n" + CM_TASK_COMPLETE_PROTOCOL + " is the completion marker.",
+    },
+    { suffix: "\nCM_TASK", display: "\nCM_TASK" },
+  ])("matches buffered and live completion-marker handling for $suffix", async ({ suffix, display }) => {
+    const prose = "I will inspect the document. I will check its title."
+    const raw = prose + suffix
+    const request = body(user("Inspect the document."))
+
+    for (const frames of [[], [raw.length], Array.from({ length: raw.length }, (_, index) => index + 1)]) {
+      const stream = frames.length > 0
+      const response = fakeResponse()
+      const bridge = {
+        hasSession: () => false,
+        run: async (_prompt, options) => {
+          for (const seq of frames) options.onProgress({ seq, finalText: raw.slice(0, seq) })
+          return bridgeRun(raw)
+        },
+      }
+      await withNoRunLogs(() => handleChatCompletions({ headers: {} }, response, { ...request, stream }, { bridge }))
+      const content = stream
+        ? streamDeltas(response)
+            .map((delta) => delta.content || "")
+            .join("")
+        : JSON.parse(response.body).choices[0].message.content
+      expect(content).toBe(prose + display)
     }
   })
 

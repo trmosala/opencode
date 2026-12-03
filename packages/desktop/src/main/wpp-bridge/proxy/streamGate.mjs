@@ -18,6 +18,8 @@
 // This module is intentionally free of any I/O, OpenAI-shape, or extension concerns so it can be
 // unit-tested in isolation and reused on either side of the bridge.
 
+import { CM_TASK_COMPLETE_PROTOCOL } from "./protocol.mjs"
+
 // Decide prose-vs-tool-call once this many non-whitespace characters have accumulated (or at
 // finalize). This is the only added latency on a prose turn: the first ~24 non-whitespace chars
 // are buffered before prose starts flowing. Large enough to contain a leading "<function_calls>"
@@ -25,9 +27,7 @@
 export const DECISION_THRESHOLD = 24
 
 export class StreamGate {
-  // How many chars of cumulative text we've already emitted as live prose. Internal: callers get
-  // the un-emitted tail via trailingDiff() at finalize rather than slicing on this cursor themselves.
-  #emittedLength = 0
+  #emitted = ""
 
   constructor({ threshold = DECISION_THRESHOLD, sentenceQuarantine = false } = {}) {
     this.threshold = Math.max(1, threshold || DECISION_THRESHOLD)
@@ -75,7 +75,15 @@ export class StreamGate {
   // tail is safe to flush. Keeps the emitted-char cursor internal to the gate.
   trailingDiff(finalContent) {
     const content = typeof finalContent === "string" ? finalContent : ""
-    return content.length > this.#emittedLength ? content.slice(this.#emittedLength) : ""
+    return content.slice(this.#emitted.length)
+  }
+
+  emittedIsPrefixOf(content) {
+    return content.startsWith(this.#emitted)
+  }
+
+  withheldWhitespace() {
+    return /^\s*/.exec(this.cumulative.slice(this.#emitted.length))[0]
   }
 
   #decide(text) {
@@ -94,7 +102,12 @@ export class StreamGate {
     const markerIndex = firstToolCallMarker(this.cumulative)
     // Otherwise stop short of a trailing fragment that could be the start of a marker split across
     // frames (e.g. cumulative ending in "{\"ty" or "<inv"), so we never stream a partial marker.
-    let emitEnd = markerIndex >= 0 ? markerIndex : this.cumulative.length - trailingMarkerPrefixLength(this.cumulative)
+    const proseEnd =
+      markerIndex >= 0
+        ? markerIndex
+        : this.cumulative.length -
+          Math.max(trailingMarkerPrefixLength(this.cumulative), trailingTaskCompleteLength(this.cumulative))
+    let emitEnd = proseEnd
 
     // Tool-bearing turns need one reversible sentence so a terminal no-tool answer can be discarded
     // after the final structural check without flashing in the UI. Release prose only once the next
@@ -103,15 +116,21 @@ export class StreamGate {
       emitEnd = sentenceReleaseEnd(this.cumulative, emitEnd)
     }
 
-    if (emitEnd <= this.#emittedLength) {
+    // Final normalization trims whitespace before XML calls and terminal completion markers.
+    // Keep that separator buffered while the next characters are still unknown.
+    if (emitEnd === proseEnd && (markerIndex < 0 || this.cumulative[markerIndex] === "<")) {
+      while (emitEnd > this.#emitted.length && /\s/.test(this.cumulative[emitEnd - 1])) emitEnd -= 1
+    }
+
+    if (emitEnd <= this.#emitted.length) {
       if (markerIndex >= 0) {
         this.state = "suppressed"
       }
       return ""
     }
 
-    const delta = this.cumulative.slice(this.#emittedLength, emitEnd)
-    this.#emittedLength = emitEnd
+    const delta = this.cumulative.slice(this.#emitted.length, emitEnd)
+    this.#emitted += delta
 
     if (markerIndex >= 0) {
       this.state = "suppressed"
@@ -168,6 +187,17 @@ function trailingMarkerPrefixLength(text) {
   }
 
   return longest
+}
+
+function trailingTaskCompleteLength(text) {
+  const marker = CM_TASK_COMPLETE_PROTOCOL
+  const trimmed = text.trimEnd()
+  if (trimmed.endsWith(marker)) return text.length - trimmed.length + marker.length
+
+  for (let length = Math.min(marker.length - 1, text.length); length > 0; length -= 1) {
+    if (text.endsWith(marker.slice(0, length))) return length
+  }
+  return 0
 }
 
 // True when the LEADING non-whitespace content looks like the start of a tool call. Mirrors the

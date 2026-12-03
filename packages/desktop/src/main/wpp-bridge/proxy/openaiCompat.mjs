@@ -590,7 +590,6 @@ export async function handleChatCompletions(request, response, body, { bridge = 
           finishReason,
           usage,
           recoveryReplay: toolRecoveryCount > 0 || completionRecoveryCount > 0,
-          preserveIndentation: normalized.content !== rawNormalized.content,
           includeUsage: shouldIncludeStreamUsage(body),
         })
         return
@@ -881,6 +880,12 @@ function createStreamSession({ sentenceQuarantine = false } = {}) {
     hasStreamed() {
       return streamed
     },
+    emittedIsPrefixOf(content) {
+      return gate.emittedIsPrefixOf(content)
+    },
+    withheldWhitespace() {
+      return gate.withheldWhitespace()
+    },
     // Given the authoritative normalized content, return the part not yet emitted live — the
     // trailing diff to flush at finalize. The emitted-char cursor stays inside the gate.
     trailingDiff(finalContent) {
@@ -890,7 +895,7 @@ function createStreamSession({ sentenceQuarantine = false } = {}) {
 }
 
 // Close out a streamed completion using the authoritative normalized result. Three shapes:
-//  1. tool_calls → the gate suppressed all live prose; emit structured tool-call chunks.
+//  1. tool_calls → finish the preamble, then emit structured tool-call chunks.
 //  2. prose already streamed live → emit only the trailing diff (normalized content past what we
 //     already sent), so the client isn't sent duplicate text.
 //  3. nothing streamed yet (short/undecided prose, or a leading-brace turn the normalizer decided
@@ -908,7 +913,6 @@ function finalizeStreamedCompletion(
     finishReason,
     usage,
     recoveryReplay = false,
-    preserveIndentation = false,
     includeUsage,
   },
 ) {
@@ -926,14 +930,12 @@ function finalizeStreamedCompletion(
     }
   }
 
-  // The whole-body writer drops leading whitespace. Emit it first for an answer stripped of thoughts.
-  if (preserveIndentation && (tool_calls?.length || recoveryReplay || !streamSession.hasStreamed())) {
-    const indentation = /^\s+(?=\S)/.exec(content)?.[0]
-    if (indentation) writeContentDelta(response, streamBase, indentation)
-  }
-
   if (Array.isArray(tool_calls) && tool_calls.length > 0) {
-    if (content) {
+    const streamedPreamble = !recoveryReplay && streamSession.hasStreamed()
+    if (streamedPreamble && streamSession.emittedIsPrefixOf(content)) {
+      writeContentDelta(response, streamBase, streamSession.trailingDiff(content))
+    } else if (content) {
+      if (streamedPreamble) writeContentDelta(response, streamBase, streamSession.withheldWhitespace())
       writeContentBody(response, streamBase, content)
     }
     writeToolCallChunks(response, streamBase, tool_calls)
