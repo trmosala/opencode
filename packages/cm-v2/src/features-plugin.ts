@@ -1,5 +1,6 @@
 import type { Plugin } from "@opencode/plugin/promise/plugin"
 import { Schema } from "effect"
+import fs from "node:fs/promises"
 import path from "node:path"
 import { Global } from "@opencode/util/global"
 import { Glob } from "@opencode/util/glob"
@@ -9,6 +10,8 @@ import { ManagedSkill } from "../../opencode/src/skill/managed"
 import { Definition } from "../../opencode/src/schedule/definition"
 import { featuresRpc, scheduleRuntimeRpc } from "./features-rpc"
 
+type Snapshot = NonNullable<Awaited<ReturnType<typeof ManagedSkill.snapshot>>>
+
 export default {
   id: "cookiemonster.features",
   async setup(ctx) {
@@ -17,6 +20,24 @@ export default {
         ? ctx.options.configDirectory
         : (process.env.OPENCODE_CONFIG_DIR ?? Global.Path.config)
     const roots = [global, ...(ctx.options.project === false ? [] : [path.join(ctx.location.directory, ".opencode")])]
+    const rawBundledRoot =
+      typeof ctx.options.bundledSkillsDirectory === "string"
+        ? ctx.options.bundledSkillsDirectory
+        : process.env.CM_BUNDLED_SKILLS_DIR
+    const bundledRoots = await (async () => {
+      if (!rawBundledRoot) return []
+      const resolved = path.resolve(rawBundledRoot)
+      const stat = await fs.stat(resolved).catch(() => undefined)
+      if (!stat?.isDirectory()) return []
+      const canonical = await fs.realpath(resolved).catch(() => resolved)
+      return [...new Set([resolved, canonical])]
+    })()
+    const bundledRoot = bundledRoots.at(-1)
+    const isBundledPath = (filepath: string) =>
+      bundledRoots.some((root) => filepath === root || filepath.startsWith(root + path.sep))
+    // Bundled skills for the current refresh, read by both skill transforms below.
+    let bundledCandidates: Snapshot[] = []
+    let bundledSeed: Registration | undefined
     let transform: Registration | undefined
     let refreshing: Promise<unknown> = Promise.resolve()
     const load = async (external = true, selected: { name: string; source: string; revision: string }[] = []) => {
@@ -30,7 +51,9 @@ export default {
               ),
             )
           ).flat(),
-          ...list.filter((skill) => !skill.path.startsWith("/builtin/")).map((skill) => skill.path),
+          ...list
+            .filter((skill) => !skill.path.startsWith("/builtin/") && !isBundledPath(skill.path))
+            .map((skill) => skill.path),
         ]),
       ]
       const managed = [
@@ -40,6 +63,21 @@ export default {
             .map((skill) => [skill.source, skill]),
         ).values(),
       ]
+      const bundledFiles = bundledRoot
+        ? await Glob.scan("**/SKILL.md", { cwd: bundledRoot, absolute: true, symlink: true }).catch(() => [])
+        : []
+      const bundledAll = [
+        ...new Map(
+          (await Promise.all(bundledFiles.toSorted().map((file) => ManagedSkill.snapshot(file).catch(() => undefined))))
+            .filter((skill) => skill !== undefined)
+            .map((skill) => [skill.source, skill]),
+        ).values(),
+      ]
+      const takenByManaged = new Set([
+        ...managed.map((skill) => skill.name.toLowerCase()),
+        ...list.filter((skill) => skill.path.startsWith("/builtin/")).map((skill) => skill.name.toLowerCase()),
+      ])
+      bundledCandidates = bundledAll.filter((skill) => !takenByManaged.has(skill.name.toLowerCase()))
       const ordered = [...managed]
       for (const selection of selected) {
         if (
@@ -52,20 +90,33 @@ export default {
           )
         )
           continue
-        const matching = managed.filter((skill) => skill.name === selection.name)
+        const matching = [...managed, ...bundledCandidates].filter((skill) => skill.name === selection.name)
         if (
           matching.length !== 1 ||
           matching[0].source !== selection.source ||
           matching[0].revision !== selection.revision
         )
           throw new Error("Skill changed. Refresh and select it again.")
-        ordered.push(matching[0])
+        if (!isBundledPath(matching[0].location)) ordered.push(matching[0])
       }
+      // Registered once, during plugin activation, so it stays ahead of core's post plugins, including
+      // opencode.config.policy: bundled skills seeded here pass through that transform's `skill.use` denies.
+      bundledSeed ??= await ctx.skill.transform((editor) => {
+        for (const skill of bundledCandidates) {
+          const parsed = SkillFile.parse(path.dirname(path.dirname(skill.location)), skill.location, skill.text)
+          if (parsed._tag === "Parsed" && !editor.get(parsed.skill.id)) editor.add(parsed.skill)
+        }
+      })
       await transform?.dispose()
-      // Register last: config transforms can be installed after initial plugin activation.
+      const activeBundled = new Set<string>()
+      // Register last: config transforms can be installed after initial plugin activation. After a refresh
+      // this runs after opencode.config.policy, so it only re-adds bundled skills that survived that policy.
       transform = await ctx.skill.transform((editor) => {
+        activeBundled.clear()
+        const survived = new Set(editor.list().filter((skill) => isBundledPath(skill.path)).map((skill) => skill.id))
         for (const skill of editor.list())
           if (
+            isBundledPath(skill.path) ||
             roots.some((root) =>
               ["skill", "skills"].some((folder) => skill.path.startsWith(path.join(root, folder) + path.sep)),
             )
@@ -75,11 +126,26 @@ export default {
           const parsed = SkillFile.parse(path.dirname(path.dirname(skill.location)), skill.location, skill.text)
           if (parsed._tag === "Parsed") editor.add(parsed.skill)
         }
+        // User copies from any source (~/.agents, ~/.claude, ~/.config/opencode, .opencode, or
+        // opencode.json skills) always win over bundled skills without producing duplicates.
+        const existingNames = new Set(editor.list().map((skill) => skill.name.toLowerCase()))
+        const existingIds = new Set(editor.list().map((skill) => skill.id.toLowerCase()))
+        for (const skill of bundledCandidates) {
+          const parsed = SkillFile.parse(path.dirname(path.dirname(skill.location)), skill.location, skill.text)
+          if (parsed._tag !== "Parsed" || !survived.has(parsed.skill.id)) continue
+          if (existingNames.has(parsed.skill.name.toLowerCase()) || existingIds.has(parsed.skill.id.toLowerCase()))
+            continue
+          editor.add(parsed.skill)
+          existingNames.add(parsed.skill.name.toLowerCase())
+          existingIds.add(parsed.skill.id.toLowerCase())
+          activeBundled.add(skill.source)
+        }
       })
       await ctx.skill.reload()
+      const activeBundledList = bundledCandidates.filter((skill) => activeBundled.has(skill.source))
       return {
         skills: [
-          ...managed
+          ...[...managed, ...activeBundledList]
             .map(({ description, ...skill }) => ({
               ...skill,
               ...(description === undefined ? {} : { description }),

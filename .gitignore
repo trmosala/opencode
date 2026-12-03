@@ -35,4 +35,6 @@ logs/
 tsconfig.tsbuildinfo
 /packages/desktop/resources/cm-ae/
 /packages/desktop/resources/cli/opencode*
+!/packages/desktop/resources/bundled-skills/
+!/packages/desktop/resources/bundled-skills/**
 /artifacts/

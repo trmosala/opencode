@@ -1,3 +1,5 @@
 [test]
 # Installs one shared "electron" stub before any test file is linked. See test/preload.ts.
 preload = ["./test/preload.ts"]
+# Do not discover third-party *.test.mjs suites shipped inside bundled skills or build outputs.
+pathIgnorePatterns = ["**/bundled-skills/**", "dist/**"]

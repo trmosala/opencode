@@ -1,3 +1,8 @@
 packages/core/migration/**/snapshot.json linguist-generated
 packages/core/src/database/migration.gen.ts linguist-generated
 packages/desktop/vendor/cm-ae/** -text linguist-vendored
+packages/desktop/resources/bundled-skills/**/*.mp3 binary
+packages/desktop/resources/bundled-skills/**/*.webp binary
+packages/desktop/resources/bundled-skills/**/*.png binary
+packages/desktop/resources/bundled-skills/**/*.jpg binary
+packages/desktop/resources/bundled-skills/**/*.jpeg binary

@@ -36,7 +36,11 @@ export async function listen(input: ListenOptions) {
     ...(config.plugin ?? []),
     [
       process.env.CM_V2_FEATURE_PLUGIN ?? new URL("./features-plugin", import.meta.url).href,
-      { configDirectory: input.config?.directory, project: input.config?.project !== false },
+      {
+        configDirectory: input.config?.directory,
+        project: input.config?.project !== false,
+        ...(process.env.CM_BUNDLED_SKILLS_DIR ? { bundledSkillsDirectory: process.env.CM_BUNDLED_SKILLS_DIR } : {}),
+      },
     ],
   ]
   // Match the CORS policy the OpenCode server applies to its own routes, including preflight.

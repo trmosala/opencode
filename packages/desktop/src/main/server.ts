@@ -12,6 +12,7 @@ import { getStore } from "./store"
 import { DEFAULT_SERVER_URL_KEY } from "./store-keys"
 import { o1CodeConfigContent } from "./wpp-bridge/proxy/providerConfig.mjs"
 import { resolveCmAePlugin } from "../cm-ae"
+import { resolveBundledSkillsDir } from "./bundled-skills"
 import { createSidecarEnv } from "./sidecar-env"
 
 export type HealthCheck = { wait: Promise<void> }
@@ -73,6 +74,9 @@ export async function spawnLocalServer(
   options: SpawnLocalServerOptions,
 ) {
   const sidecar = join(dirname(fileURLToPath(import.meta.url)), "sidecar.js")
+  const bundledSkillsDir =
+    process.env.CM_BUNDLED_SKILLS_DIR ||
+    resolveBundledSkillsDir({ isPackaged: app.isPackaged, resourcesPath: process.resourcesPath })
   const child = utilityProcess.fork(sidecar, [], {
     cwd: process.cwd(),
     env: {
@@ -80,6 +84,7 @@ export async function spawnLocalServer(
       ...(app.isPackaged
         ? { CM_V2_FEATURE_PLUGIN: pathToFileURL(join(process.resourcesPath, "cm-v2-features")).href }
         : {}),
+      ...(bundledSkillsDir ? { CM_BUNDLED_SKILLS_DIR: bundledSkillsDir } : {}),
     },
     serviceName: SIDECAR_SERVICE_NAME,
     stdio: "pipe",

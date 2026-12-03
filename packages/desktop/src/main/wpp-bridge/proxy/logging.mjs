@@ -61,6 +61,8 @@ function payloadSummary(payload) {
 const PAYLOAD_FIELDS = new Set([
   "prompt",
   "finalText",
+  "finalThinking",
+  "reasoning_content",
   "content",
   "arguments",
   "text",

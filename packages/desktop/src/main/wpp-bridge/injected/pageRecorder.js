@@ -502,6 +502,7 @@
       model: null,
       primaryMessageId: null,
       finalText: "",
+      finalThinking: "",
       alternateAssistantTexts: {},
       finishReason: null,
       usage: null,
@@ -657,8 +658,34 @@
           }
         }
 
-        if (typeof delta.thinking === "string") {
-          event.thinking += delta.thinking
+        const deltaThinking =
+          typeof delta.thinking === "string"
+            ? delta.thinking
+            : typeof delta.reasoning_content === "string"
+              ? delta.reasoning_content
+              : typeof delta.reasoning === "string"
+                ? delta.reasoning
+                : ""
+        if (deltaThinking) {
+          event.thinking += deltaThinking
+          if (!alternateMessageId) {
+            record.finalThinking = (record.finalThinking || "") + deltaThinking
+          }
+        } else {
+          const messageThinking =
+            typeof message.thinking === "string"
+              ? message.thinking
+              : typeof message.reasoning_content === "string"
+                ? message.reasoning_content
+                : typeof message.reasoning === "string"
+                  ? message.reasoning
+                  : ""
+          if (messageThinking && !alternateMessageId) {
+            const currentThinking = record.finalThinking || ""
+            const nextThinking = reconcileMessageContent(currentThinking, messageThinking)
+            event.thinking += nextThinking.slice(currentThinking.length)
+            record.finalThinking = nextThinking
+          }
         }
 
         if (Array.isArray(delta.tool_calls)) {
@@ -917,6 +944,7 @@
       responseHeaders: record.responseHeaders || {},
       model: record.model || null,
       finalText: record.finalText || "",
+      finalThinking: record.finalThinking || "",
       alternateAssistantTexts: record.alternateAssistantTexts || {},
       finishReason: record.finishReason || null,
       usage: record.usage || null,

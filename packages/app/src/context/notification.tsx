@@ -17,6 +17,8 @@ import { ServerConnection, useServer } from "./server"
 import { type DraftTab, useTabs } from "./tabs"
 import { requireServerKey } from "@/utils/session-route"
 import type { ServerScope } from "@/utils/server-scope"
+import { createWindowFocus } from "@/utils/window-focus"
+import { isAbortError } from "./global-sync/bootstrap"
 
 type NotificationBase = {
   directory?: string
@@ -130,6 +132,7 @@ export const { use: useNotification, provider: NotificationProvider } = createSi
     const platform = usePlatform()
     const settings = useSettings()
     const language = useLanguage()
+    const isWindowFocused = createWindowFocus()
     const owner = getOwner()
     const states = new Map<ServerScope, { dispose: () => void; state: NotificationState }>()
 
@@ -159,6 +162,7 @@ export const { use: useNotification, provider: NotificationProvider } = createSi
             active: () => server.scope(activeServer()) === ctx.sdk.scope,
             directory: activeDirectory,
             sessionID: activeSession,
+            isWindowFocused,
             platform,
             settings,
             language,
@@ -197,6 +201,7 @@ export const { use: useNotification, provider: NotificationProvider } = createSi
 
     return {
       ready: () => selected().ready(),
+      isWindowFocused,
       ensureServerState: ensure,
       session: {
         all: (session: string) => selected().session.all(session),
@@ -216,6 +221,29 @@ export const { use: useNotification, provider: NotificationProvider } = createSi
   },
 })
 
+export function MarkSessionNotificationsViewed(props: { sessionID?: () => string | undefined }) {
+  trackSessionNotificationsViewed(() => props.sessionID?.(), useNotification())
+  return null
+}
+
+export function trackSessionNotificationsViewed(
+  sessionID: Accessor<string | undefined>,
+  notification: {
+    ready: Accessor<boolean>
+    isWindowFocused: Accessor<boolean>
+    session: {
+      unseenCount: (sessionID: string) => number
+      markViewed: (sessionID: string) => void
+    }
+  },
+) {
+  createEffect(() => {
+    const id = sessionID()
+    if (!id || !notification.isWindowFocused() || !notification.ready()) return
+    if (notification.session.unseenCount(id) > 0) notification.session.markViewed(id)
+  })
+}
+
 type NotificationState = ReturnType<typeof createServerNotificationState>
 
 function createServerNotificationState(input: {
@@ -224,6 +252,7 @@ function createServerNotificationState(input: {
   active: Accessor<boolean>
   directory: Accessor<string | undefined>
   sessionID: Accessor<string | undefined>
+  isWindowFocused: Accessor<boolean>
   platform: ReturnType<typeof usePlatform>
   settings: ReturnType<typeof useSettings>
   language: ReturnType<typeof useLanguage>
@@ -371,25 +400,43 @@ function createServerNotificationState(input: {
     })
   }
 
+  const isAbortedSessionError = (error: EventSessionError["properties"]["error"] | undefined) => {
+    if (!error) return false
+    if (typeof error === "object" && "name" in error && error.name === "MessageAbortedError") return true
+    if (isAbortError(error)) return true
+    const message =
+      typeof error === "string"
+        ? error
+        : typeof error === "object" && "data" in error && error.data && typeof error.data === "object" && "message" in error.data
+          ? String(error.data.message ?? "")
+          : ""
+    return Boolean(message) && isAbortError({ message })
+  }
+
   const handleSessionError = (
     directory: string,
     event: { properties: { sessionID?: string; error?: EventSessionError["properties"]["error"] } },
     time: number,
   ) => {
+    const error = "error" in event.properties ? event.properties.error : undefined
+    if (isAbortedSessionError(error)) return
     const sessionID = event.properties.sessionID
     void lookup(directory, sessionID).then((session) => {
       if (meta.disposed) return
       if (session?.parentID) return
 
-      if (settings.sounds.errorsEnabled()) {
+      const viewed = viewedInCurrentSession(directory, sessionID)
+      // Suppress sound/OS alert only when the user is actively looking at this session in a focused
+      // window; unfocused windows must still alert so background errors are never missed.
+      const activelyViewing = viewed && input.isWindowFocused()
+      if (!activelyViewing && settings.sounds.errorsEnabled()) {
         void playSoundById(settings.sounds.errors())
       }
 
-      const error = "error" in event.properties ? event.properties.error : undefined
       append({
         directory,
         time,
-        viewed: viewedInCurrentSession(directory, sessionID),
+        viewed: activelyViewing,
         type: "error",
         session: sessionID ?? "global",
         error,
@@ -398,7 +445,7 @@ function createServerNotificationState(input: {
         session?.title ??
         (typeof error === "string" ? error : language.t("notification.session.error.fallbackDescription"))
       const href = sessionID ? `/${base64Encode(directory)}/session/${sessionID}` : `/${base64Encode(directory)}`
-      if (settings.notifications.errors()) {
+      if (!activelyViewing && settings.notifications.errors()) {
         void platform.notify(language.t("notification.session.error.title"), description, () => input.navigate(href))
       }
     })

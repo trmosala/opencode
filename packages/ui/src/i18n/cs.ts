@@ -96,6 +96,7 @@ export const dict: Record<string, string> = {
   "ui.messagePart.review.title": "Zkontrolujte své odpovědi",
   "ui.messagePart.questions.dismissed": "Otázky byly zamítnuty",
   "ui.messagePart.compaction": "Relace zkomprimována",
+  "ui.messagePart.reasoning.title": "Myšlenkový proces",
   "ui.messagePart.context.read.one": "{{count}} číst",
   "ui.messagePart.context.read.other": "{{count}} čte",
   "ui.messagePart.context.read.few": "{{count}} čtení",
