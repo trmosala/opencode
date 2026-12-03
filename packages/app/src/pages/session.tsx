@@ -51,7 +51,7 @@ import { useServerSync } from "@/context/server-sync"
 import { useLanguage } from "@/context/language"
 import { useLayout } from "@/context/layout"
 import { ModelsProvider } from "@/context/models"
-import { useNotification } from "@/context/notification"
+import { MarkSessionNotificationsViewed } from "@/context/notification"
 import { PromptProvider, usePrompt } from "@/context/prompt"
 import { usePlatform } from "@/context/platform"
 import { SDKProvider, useSDK } from "@/context/sdk"
@@ -309,17 +309,6 @@ function TargetServerScopedProviders(
       <ModelsProvider directory={props.directory}>{props.children}</ModelsProvider>
     </>
   )
-}
-
-function MarkSessionNotificationsViewed(props: { sessionID?: () => string | undefined }) {
-  const notification = useNotification()
-  createEffect(() => {
-    const sessionID = props.sessionID?.()
-    if (!sessionID || !notification.isWindowFocused() || !notification.ready()) return
-    if (notification.session.unseenCount(sessionID) === 0) return
-    notification.session.markViewed(sessionID)
-  })
-  return null
 }
 
 function SessionProviders(props: ParentProps) {

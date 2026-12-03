@@ -221,6 +221,29 @@ export const { use: useNotification, provider: NotificationProvider } = createSi
   },
 })
 
+export function MarkSessionNotificationsViewed(props: { sessionID?: () => string | undefined }) {
+  trackSessionNotificationsViewed(() => props.sessionID?.(), useNotification())
+  return null
+}
+
+export function trackSessionNotificationsViewed(
+  sessionID: Accessor<string | undefined>,
+  notification: {
+    ready: Accessor<boolean>
+    isWindowFocused: Accessor<boolean>
+    session: {
+      unseenCount: (sessionID: string) => number
+      markViewed: (sessionID: string) => void
+    }
+  },
+) {
+  createEffect(() => {
+    const id = sessionID()
+    if (!id || !notification.isWindowFocused() || !notification.ready()) return
+    if (notification.session.unseenCount(id) > 0) notification.session.markViewed(id)
+  })
+}
+
 type NotificationState = ReturnType<typeof createServerNotificationState>
 
 function createServerNotificationState(input: {
