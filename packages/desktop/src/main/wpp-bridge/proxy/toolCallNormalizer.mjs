@@ -632,6 +632,7 @@ function parseTrailingToolCallJsons(content) {
   const objects = extractJsonObjectsWithPositions(content)
   const calls = []
   let cursor = content.length
+  let whitespaceTailLength = 0
 
   for (let index = objects.length - 1; index >= 0; index -= 1) {
     const candidate = objects[index]
@@ -640,6 +641,7 @@ function parseTrailingToolCallJsons(content) {
     if (calls.length ? /[^\s,]/.test(gap) : gap.trim()) {
       break
     }
+    if (!whitespaceTailLength && gap.includes(",")) whitespaceTailLength = calls.length
 
     let parsed
 
@@ -658,6 +660,9 @@ function parseTrailingToolCallJsons(content) {
     cursor = candidate.start
   }
 
+  if (whitespaceTailLength && !content.slice(0, cursor).trimEnd().endsWith("[")) {
+    return calls.slice(-whitespaceTailLength)
+  }
   return calls.length > 0 ? calls : null
 }
 

@@ -59,6 +59,20 @@ describe("JSON tool-call batches", () => {
     ])
   })
 
+  test("only groups comma-separated trailing calls inside an unclosed array", () => {
+    const write = '{"type":"tool_call","tool":"write","args":{"filePath":"A","content":"test"}}'
+    const read = '{"type":"tool_call","tool":"read","args":{"filePath":"B"}}'
+    const cases = [
+      { raw: write + ", " + read, names: ["read"] },
+      { raw: write + "\n" + read, names: ["write", "read"] },
+      { raw: "I will use these calls:\n[ \n" + write + ", " + read, names: ["write", "read"] },
+    ]
+
+    for (const { raw, names } of cases) {
+      expect(normalizeAssistantMessage(raw).tool_calls.map((call) => call.function.name)).toEqual(names)
+    }
+  })
+
   test("keeps every delegated call in a trailing array", () => {
     const response = normalizeAssistantMessage(
       '[{"name":"read","filePath":"A"},{"name":"write","filePath":"B","content":"test"}]',
