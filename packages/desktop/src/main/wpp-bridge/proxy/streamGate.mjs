@@ -82,6 +82,10 @@ export class StreamGate {
     return content.startsWith(this.#emitted)
   }
 
+  withheldWhitespace() {
+    return /^\s*/.exec(this.cumulative.slice(this.#emitted.length))[0]
+  }
+
   #decide(text) {
     this.state = leadingLooksLikeToolCall(text) ? "suppressed" : "prose"
   }

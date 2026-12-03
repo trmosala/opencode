@@ -913,6 +913,44 @@ describe("required tool-call recovery", () => {
     }
   })
 
+  test("keeps the live separator before a rewritten tool-call preamble", async () => {
+    const preamble = "Reading the current document\n\n"
+    const live = preamble + '<invoke name="read"></invoke>'
+    const recorded = { id: "recorded", name: "read", arguments: "{}" }
+    const frames = {
+      whole: [live.length],
+      split: [preamble.length, live.length],
+      characters: Array.from({ length: live.length }, (_, index) => index + 1),
+    }
+
+    for (const quarantine of [false, true]) {
+      const request = (quarantine ? toolBody : body)(user("Read the file."))
+      for (const [pattern, ends] of Object.entries(frames)) {
+        const response = fakeResponse()
+        const bridge = {
+          hasSession: () => false,
+          run: async (_prompt, options) => {
+            for (const end of ends) options.onProgress({ seq: end, finalText: live.slice(0, end) })
+            return bridgeRun("Opening README.", { toolCallParts: { recorded } })
+          },
+        }
+        await withNoRunLogs(() =>
+          handleChatCompletions({ headers: {} }, response, { ...request, stream: true }, { bridge }),
+        )
+
+        expect(
+          streamDeltas(response)
+            .map((delta) => delta.content || "")
+            .join(""),
+          pattern + ", quarantine=" + quarantine,
+        ).toBe("Reading the current document\n\nOpening README.")
+        expect(streamedToolCalls(response)).toEqual([
+          { id: recorded.id, type: "function", function: { name: recorded.name, arguments: recorded.arguments } },
+        ])
+      }
+    }
+  })
+
   test("returns a typed error when the bounded replay also omits the required tool call", async () => {
     const response = fakeResponse()
     const bridge = {

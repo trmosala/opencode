@@ -883,6 +883,9 @@ function createStreamSession({ sentenceQuarantine = false } = {}) {
     emittedIsPrefixOf(content) {
       return gate.emittedIsPrefixOf(content)
     },
+    withheldWhitespace() {
+      return gate.withheldWhitespace()
+    },
     // Given the authoritative normalized content, return the part not yet emitted live — the
     // trailing diff to flush at finalize. The emitted-char cursor stays inside the gate.
     trailingDiff(finalContent) {
@@ -928,9 +931,11 @@ function finalizeStreamedCompletion(
   }
 
   if (Array.isArray(tool_calls) && tool_calls.length > 0) {
-    if (!recoveryReplay && streamSession.hasStreamed() && streamSession.emittedIsPrefixOf(content)) {
+    const streamedPreamble = !recoveryReplay && streamSession.hasStreamed()
+    if (streamedPreamble && streamSession.emittedIsPrefixOf(content)) {
       writeContentDelta(response, streamBase, streamSession.trailingDiff(content))
     } else if (content) {
+      if (streamedPreamble) writeContentDelta(response, streamBase, streamSession.withheldWhitespace())
       writeContentBody(response, streamBase, content)
     }
     writeToolCallChunks(response, streamBase, tool_calls)
