@@ -27,9 +27,7 @@ import { CM_TASK_COMPLETE_PROTOCOL } from "./protocol.mjs"
 export const DECISION_THRESHOLD = 24
 
 export class StreamGate {
-  // How many chars of cumulative text we've already emitted as live prose. Internal: callers get
-  // the un-emitted tail via trailingDiff() at finalize rather than slicing on this cursor themselves.
-  #emittedLength = 0
+  #emitted = ""
 
   constructor({ threshold = DECISION_THRESHOLD, sentenceQuarantine = false } = {}) {
     this.threshold = Math.max(1, threshold || DECISION_THRESHOLD)
@@ -77,7 +75,11 @@ export class StreamGate {
   // tail is safe to flush. Keeps the emitted-char cursor internal to the gate.
   trailingDiff(finalContent) {
     const content = typeof finalContent === "string" ? finalContent : ""
-    return content.length > this.#emittedLength ? content.slice(this.#emittedLength) : ""
+    return content.slice(this.#emitted.length)
+  }
+
+  emittedIsPrefixOf(content) {
+    return content.startsWith(this.#emitted)
   }
 
   #decide(text) {
@@ -113,18 +115,18 @@ export class StreamGate {
     // Final normalization trims whitespace before XML calls and terminal completion markers.
     // Keep that separator buffered while the next characters are still unknown.
     if (emitEnd === proseEnd && (markerIndex < 0 || this.cumulative[markerIndex] === "<")) {
-      while (emitEnd > this.#emittedLength && /\s/.test(this.cumulative[emitEnd - 1])) emitEnd -= 1
+      while (emitEnd > this.#emitted.length && /\s/.test(this.cumulative[emitEnd - 1])) emitEnd -= 1
     }
 
-    if (emitEnd <= this.#emittedLength) {
+    if (emitEnd <= this.#emitted.length) {
       if (markerIndex >= 0) {
         this.state = "suppressed"
       }
       return ""
     }
 
-    const delta = this.cumulative.slice(this.#emittedLength, emitEnd)
-    this.#emittedLength = emitEnd
+    const delta = this.cumulative.slice(this.#emitted.length, emitEnd)
+    this.#emitted += delta
 
     if (markerIndex >= 0) {
       this.state = "suppressed"

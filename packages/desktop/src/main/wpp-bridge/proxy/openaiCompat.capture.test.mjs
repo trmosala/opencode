@@ -885,6 +885,34 @@ describe("required tool-call recovery", () => {
     }
   })
 
+  test("keeps a rewritten recorder tool-call preamble intact across frame splits", async () => {
+    const live = "I found the file. I will read it now."
+    const final = "Opening README. Reading the introduction."
+    const recorded = { id: "recorded", name: "read", arguments: '{"filePath":"README.md"}' }
+
+    for (const ends of [[live.length], Array.from({ length: live.length }, (_, index) => index + 1)]) {
+      const response = fakeResponse()
+      const bridge = {
+        hasSession: () => false,
+        run: async (_prompt, options) => {
+          for (const end of ends) options.onProgress({ seq: end, finalText: live.slice(0, end) })
+          return bridgeRun(final, { toolCallParts: { recorded } })
+        },
+      }
+      const request = { ...toolBody(user("Read the file.")), stream: true }
+      await withNoRunLogs(() => handleChatCompletions({ headers: {} }, response, request, { bridge }))
+
+      expect(
+        streamDeltas(response)
+          .map((delta) => delta.content || "")
+          .join(""),
+      ).toBe("I found the file. Opening README. Reading the introduction.")
+      expect(streamedToolCalls(response)).toEqual([
+        { id: recorded.id, type: "function", function: { name: recorded.name, arguments: recorded.arguments } },
+      ])
+    }
+  })
+
   test("returns a typed error when the bounded replay also omits the required tool call", async () => {
     const response = fakeResponse()
     const bridge = {

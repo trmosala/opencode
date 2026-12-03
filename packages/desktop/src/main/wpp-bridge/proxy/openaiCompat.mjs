@@ -880,6 +880,9 @@ function createStreamSession({ sentenceQuarantine = false } = {}) {
     hasStreamed() {
       return streamed
     },
+    emittedIsPrefixOf(content) {
+      return gate.emittedIsPrefixOf(content)
+    },
     // Given the authoritative normalized content, return the part not yet emitted live — the
     // trailing diff to flush at finalize. The emitted-char cursor stays inside the gate.
     trailingDiff(finalContent) {
@@ -925,7 +928,7 @@ function finalizeStreamedCompletion(
   }
 
   if (Array.isArray(tool_calls) && tool_calls.length > 0) {
-    if (!recoveryReplay && streamSession.hasStreamed()) {
+    if (!recoveryReplay && streamSession.hasStreamed() && streamSession.emittedIsPrefixOf(content)) {
       writeContentDelta(response, streamBase, streamSession.trailingDiff(content))
     } else if (content) {
       writeContentBody(response, streamBase, content)
