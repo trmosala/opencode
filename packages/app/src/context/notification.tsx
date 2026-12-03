@@ -17,6 +17,7 @@ import { ServerConnection, useServer } from "./server"
 import { type DraftTab, useTabs } from "./tabs"
 import { requireServerKey } from "@/utils/session-route"
 import type { ServerScope } from "@/utils/server-scope"
+import { createWindowFocus } from "@/utils/window-focus"
 import { isAbortError } from "./global-sync/bootstrap"
 
 type NotificationBase = {
@@ -131,6 +132,7 @@ export const { use: useNotification, provider: NotificationProvider } = createSi
     const platform = usePlatform()
     const settings = useSettings()
     const language = useLanguage()
+    const isWindowFocused = createWindowFocus()
     const owner = getOwner()
     const states = new Map<ServerScope, { dispose: () => void; state: NotificationState }>()
 
@@ -160,6 +162,7 @@ export const { use: useNotification, provider: NotificationProvider } = createSi
             active: () => server.scope(activeServer()) === ctx.sdk.scope,
             directory: activeDirectory,
             sessionID: activeSession,
+            isWindowFocused,
             platform,
             settings,
             language,
@@ -198,6 +201,7 @@ export const { use: useNotification, provider: NotificationProvider } = createSi
 
     return {
       ready: () => selected().ready(),
+      isWindowFocused,
       ensureServerState: ensure,
       session: {
         all: (session: string) => selected().session.all(session),
@@ -225,6 +229,7 @@ function createServerNotificationState(input: {
   active: Accessor<boolean>
   directory: Accessor<string | undefined>
   sessionID: Accessor<string | undefined>
+  isWindowFocused: Accessor<boolean>
   platform: ReturnType<typeof usePlatform>
   settings: ReturnType<typeof useSettings>
   language: ReturnType<typeof useLanguage>
@@ -385,9 +390,6 @@ function createServerNotificationState(input: {
     return Boolean(message) && isAbortError({ message })
   }
 
-  const isWindowFocused = () =>
-    typeof document === "undefined" || (document.visibilityState === "visible" && document.hasFocus())
-
   const handleSessionError = (
     directory: string,
     event: { properties: { sessionID?: string; error?: EventSessionError["properties"]["error"] } },
@@ -403,7 +405,7 @@ function createServerNotificationState(input: {
       const viewed = viewedInCurrentSession(directory, sessionID)
       // Suppress sound/OS alert only when the user is actively looking at this session in a focused
       // window; unfocused windows must still alert so background errors are never missed.
-      const activelyViewing = viewed && isWindowFocused()
+      const activelyViewing = viewed && input.isWindowFocused()
       if (!activelyViewing && settings.sounds.errorsEnabled()) {
         void playSoundById(settings.sounds.errors())
       }

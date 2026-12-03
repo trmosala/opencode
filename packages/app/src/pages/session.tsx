@@ -315,7 +315,7 @@ function MarkSessionNotificationsViewed(props: { sessionID?: () => string | unde
   const notification = useNotification()
   createEffect(() => {
     const sessionID = props.sessionID?.()
-    if (!notification.ready() || !sessionID) return
+    if (!sessionID || !notification.isWindowFocused() || !notification.ready()) return
     if (notification.session.unseenCount(sessionID) === 0) return
     notification.session.markViewed(sessionID)
   })
