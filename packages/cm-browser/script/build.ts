@@ -1,8 +1,8 @@
 const outdir = new URL("../dist/", import.meta.url)
 const result = await Bun.build({
   target: "bun",
-  entrypoints: [new URL("../src/v2.ts", import.meta.url).pathname],
-  outdir: outdir.pathname,
+  entrypoints: [Bun.fileURLToPath(new URL("../src/v2.ts", import.meta.url))],
+  outdir: Bun.fileURLToPath(outdir),
   naming: "server.js",
   format: "esm",
 })
