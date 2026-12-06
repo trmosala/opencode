@@ -1,28 +1,41 @@
 import path from "node:path"
 import { Global } from "@opencode/util/global"
+import { setTimeout as delay } from "node:timers/promises"
 import { randomBytes } from "node:crypto"
 import type { OpenCodeClient } from "@opencode/client"
 import { Permission } from "@opencode/core/permission"
-import { ManagedSkill } from "../../opencode/src/skill/managed"
-import { featuresRpc } from "./features-rpc"
+import type { Context } from "@opencode/plugin/promise/plugin"
+import { ManagedSkill } from "./managed-skill"
 
 export class ManagedSkills {
   private reviews = new Map<string, { digest: string; expires: number }>()
   private chain: Promise<unknown> = Promise.resolve()
   constructor(
-    readonly client: OpenCodeClient,
+    readonly client: () => Promise<OpenCodeClient>,
+    readonly ctx: Context,
     readonly configDirectory = process.env.OPENCODE_CONFIG_DIR ?? Global.Path.config,
-    readonly project = true,
+    readonly project = !/^(1|true|yes|on)$/i.test(
+      process.env.OPENCODE_CONFIG_PROJECT_DISABLE ?? process.env.OPENCODE_DISABLE_PROJECT_CONFIG ?? "",
+    ),
   ) {}
 
   async fresh(directory: string) {
-    const result = await this.client.rpc(featuresRpc).refresh({}, { location: { directory } })
-    // Discovery may expose the same file through multiple roots. Keep distinct sources.
-    return [...new Map(result.skills.map((skill) => [skill.source, skill])).values()]
+    if (directory !== this.ctx.location.directory) throw new Error("AE skill workspace does not match the plugin")
+    const { data } = await this.ctx.skill.list()
+    const files = [...new Map(data.map((skill) => [skill.path, skill])).values()]
+    const snapshots = await Promise.all(
+      files.map((skill) =>
+        ManagedSkill.snapshot(skill.path).then(
+          (saved) => ({ ...saved, id: skill.id }),
+          () => undefined,
+        ),
+      ),
+    )
+    return snapshots.filter((skill) => skill !== undefined)
   }
 
   async catalog(directory: string) {
-    const agent = (await this.client.agent.list({ location: { directory } })).data[0]
+    const agent = (await (await this.client()).agent.list({ location: { directory } })).data[0]
     return (await this.fresh(directory))
       .filter((skill) => Permission.evaluate("skill", skill.id, agent?.permissions ?? []).effect !== "deny")
       .map(({ name, description, source, revision }) => ({ name, description, source, revision }))
@@ -37,7 +50,7 @@ export class ManagedSkills {
 
   async validate(directory: string, selected: ManagedSkill.Selection) {
     const info = await this.resolve(directory, selected)
-    const agent = (await this.client.agent.list({ location: { directory } })).data[0]
+    const agent = (await (await this.client()).agent.list({ location: { directory } })).data[0]
     if (Permission.evaluate("skill", info.id, agent?.permissions ?? []).effect === "deny")
       throw new Error("Skill is denied by CM permissions.")
     return { name: info.name, description: info.description, source: info.source, revision: info.revision }
@@ -86,6 +99,15 @@ export class ManagedSkills {
       if ((await this.fresh(directory)).some((item) => item.name.toLowerCase() === draft.name.toLowerCase()))
         throw new Error("A skill with this name already exists. Nothing was overwritten.")
       const info = await ManagedSkill.create(target.root, draft)
+      // The upstream skill watcher debounces manifest changes before publishing its new roster.
+      const deadline = Date.now() + 2000
+      while (
+        !(await this.fresh(directory)).some((skill) => skill.source === info.source && skill.revision === info.revision)
+      ) {
+        if (Date.now() >= deadline)
+          throw new Error("Skill was saved but has not appeared in the OpenCode catalog. Refresh the picker.")
+        await delay(50)
+      }
       await this.resolve(directory, info)
       return {
         name: info.name,
@@ -166,14 +188,14 @@ export class ManagedSkills {
     })
   }
 
-  select(directory: string, input: { sessionID: string; selected: ManagedSkill.Selection[] }) {
+  select(directory: string, input: { sessionID: string; selected: readonly ManagedSkill.Selection[] }) {
     return this.serialize(async () => {
-      const session = await this.client.session.get({ sessionID: input.sessionID })
+      const session = await (await this.client()).session.get({ sessionID: input.sessionID })
       if (path.resolve(session.location.directory) !== directory)
         throw new Error("Skill selection workspace does not match the session")
       // Resolve the entire batch before admitting any selection.
       const list = await Promise.all(input.selected.map((selected) => this.resolve(directory, selected)))
-      const agents = await this.client.agent.list({ location: { directory } })
+      const agents = await (await this.client()).agent.list({ location: { directory } })
       const agent = session.agent ? agents.data.find((agent) => agent.id === session.agent) : agents.data[0]
       for (const skill of list)
         if (
@@ -181,13 +203,9 @@ export class ManagedSkills {
         )
           throw new Error("Skill is denied by CM permissions.")
       for (const skill of list) {
-        await this.client
-          .rpc(featuresRpc)
-          .refresh(
-            { selected: [{ name: skill.name, source: skill.source, revision: skill.revision }] },
-            { location: { directory } },
-          )
-        await this.client.experimental.session.skill({ sessionID: input.sessionID, id: skill.id, resume: false })
+        await (
+          await this.client()
+        ).experimental.session.skill({ sessionID: input.sessionID, id: skill.id, resume: false })
       }
       return { selected: input.selected }
     })

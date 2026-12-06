@@ -1,5 +1,5 @@
 import { app, powerMonitor, safeStorage, type BrowserWindow } from "electron"
-import { nativeT } from "../native-translations"
+import { nativeT } from "../native/translations"
 import { createVaultAccess } from "./vault-access"
 import { vaultAuthentication } from "./vault-auth"
 

@@ -1,19 +1,5 @@
 [data-component="session-progress-indicator-v2"] {
-  --_duration: 1200ms;
   display: block;
   flex-shrink: 0;
   color: var(--v2-icon-icon-muted, #808080);
-  animation: session-progress-indicator-v2-spin var(--_duration) linear infinite;
-}
-
-@keyframes session-progress-indicator-v2-spin {
-  to {
-    transform: rotate(360deg);
-  }
-}
-
-@media (prefers-reduced-motion: reduce) {
-  [data-component="session-progress-indicator-v2"] {
-    animation: none;
-  }
 }

@@ -1,3 +1,4 @@
+import { parse } from "acorn"
 import { spawnSync } from "node:child_process"
 import { lstatSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs"
 import path from "node:path"
@@ -49,11 +50,7 @@ const approvalTools = [
 export type CmAePlugin = [string, { releaseMetadata: { cookieMonsterVersion: string } }]
 
 // Read bytes once: syntax checks and staging use these same bytes, never import the artifact.
-export function readCmAeBundle(
-  directory: string,
-  executable = process.versions.bun ? "node" : process.execPath,
-  staged = false,
-) {
+export function readCmAeBundle(directory: string, executable?: string, staged = false) {
   const root = lstatSync(directory, { throwIfNoEntry: false })
   if (!root) return undefined
   if (!root.isDirectory() || root.isSymbolicLink()) throw new Error("cm-ae must be a regular directory")
@@ -100,7 +97,15 @@ export function readCmAeBundle(
     throw new Error("cm-ae permissions must contain known AE tools with safe actions")
   }
   for (const file of files.filter((file) => file.name.endsWith(".mjs"))) {
-    // Electron's embedded Node supports --check. No standalone Node is needed in the installed app.
+    if (!executable) {
+      try {
+        parse(file.data.toString("utf8"), { ecmaVersion: "latest", sourceType: "module" })
+      } catch (error) {
+        throw new Error(`cm-ae syntax check failed: ${file.name}`, { cause: error })
+      }
+      continue
+    }
+    // The installer disables Electron's Node mode, so use the parser by default.
     // Clear preload options so validation cannot run user-supplied startup modules.
     const check = spawnSync(executable, ["--check", "--input-type=module"], {
       input: file.data,

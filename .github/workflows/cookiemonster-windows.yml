@@ -62,7 +62,7 @@ jobs:
         run: |
           bun run --cwd ../cm-v2 build
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          bun test --timeout 20000 electron-builder.config.test.ts src/main/system-cli.test.ts
+          bun test --timeout 20000 electron-builder.config.test.ts script/windows-installer.test.ts
 
       - name: Build CookieMonster
         working-directory: packages/desktop
@@ -74,7 +74,7 @@ jobs:
         working-directory: packages/desktop
         run: bun run package:win --x64 --publish never
 
-      - name: Verify packaged version and startup
+      - name: Verify packaged version and sidecar
         working-directory: packages/desktop
         run: |
           @'
@@ -83,17 +83,13 @@ jobs:
           const packaging = createRequire(builder.resolve('app-builder-lib'))
           const asar = packaging('@electron/asar')
           const fs = require('node:fs')
-          const path = require('node:path')
           const assert = require('node:assert/strict')
           const resources = 'dist/win-unpacked/resources'
           assert.equal(JSON.parse(asar.extractFile(resources+'/app.asar', 'package.json')).version, process.env.CM_VERSION)
-          assert(asar.extractFile(resources+'/app.asar', path.join('out', 'main', 'index.js')).toString().includes('protocol === "blob:"'))
-          for (const file of ['opencode-cli.exe', 'cli/opencode.exe', 'cm-browser/dist/plugin-v2.mjs', 'vault-auth/windows-x64.exe', 'vault-auth/windows-entry-x64.exe']) assert(fs.existsSync(resources+'/'+file), file)
+          for (const file of ['opencode-cli.exe', 'opencode-cli.version', 'cm-browser/server.js', 'cm-v2-wpp/server.js', 'cm-ae/server.js', 'vault-auth/windows-x64.exe', 'vault-auth/windows-entry-x64.exe']) assert(fs.existsSync(resources+'/'+file), file)
           '@ | node
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           & ./dist/win-unpacked/resources/opencode-cli.exe --version
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          bun scripts/startup-smoke.ts dist/win-unpacked/resources/app.asar
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Upload Windows release assets

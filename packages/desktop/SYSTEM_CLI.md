@@ -1,6 +1,6 @@
 # CookieMonster macOS installation
 
-macOS is the supported CookieMonster release target. Branded builds ship an app-only DMG and ZIP, not a system-wide PKG. The desktop app retains its bundled internal sidecar but does not install a public `opencode` command or provide Open Design command discovery. Legacy Windows public CLI installation remains unchanged in source.
+Branded macOS builds ship a DMG and ZIP containing CookieMonster.app. The desktop ships its own internal OpenCode sidecar. The per-user installation leaves the system command path alone.
 
 ## Per-user installation
 
@@ -25,18 +25,16 @@ CM_BRAND=1 CM_UNSIGNED=0 OPENCODE_CHANNEL=prod bun run build
 CM_BRAND=1 CM_UNSIGNED=0 OPENCODE_CHANNEL=prod bun run package:mac -- --publish never
 ```
 
-To produce only the DMG, use `CM_BRAND=1 CM_UNSIGNED=0 OPENCODE_CHANNEL=prod bun run package -- --mac dmg --publish never` after building. Signing, hardened runtime, and notarization remain enabled when `CM_UNSIGNED` is not `1`. Credentials must stay in the local signing environment or keychain, never in the repository.
+Set `CM_VERSION=2.4.5-cm.1` at package time for revision 1. Use `CM_UNSIGNED=1` to build without Developer ID signing and notarization.
 
 ## Removal and legacy installs
 
 For a new per-user installation, quit CookieMonster and remove `~/Applications/CookieMonster.app`. This leaves settings and WPP sign-in data intact and requires no privileged cleanup.
 
-An older PKG installation can still own `/Applications/CookieMonster.app` and `/usr/local/bin/opencode`. The new app neither updates nor removes those files. IT can run `sudo packages/desktop/scripts/uninstall-macos-cli.sh` from a trusted checkout before removing the old system app. The script requires the relative layout of `resources/macos/pkg-scripts/cli-link.sh`; it removes only exact CookieMonster symlink targets, including dangling links, and leaves unrelated commands untouched. IT can forget the old package receipt according to its policy. Legacy cleanup is not required to run the new per-user app.
+Older PKG installations can still own `/Applications/CookieMonster.app` and `/usr/local/bin/opencode`. IT can remove those separately using its existing device-management procedure.
 
 ## Validation and releases
 
-Run `bun test electron-builder.config.test.ts src/main/macos-user-install.test.ts src/main/system-cli.test.ts --timeout 20000` from `packages/desktop` for packaging, user-install, and public CLI capability checks.
+Run `bun test electron-builder.config.test.ts src/main/macos-user-install.test.ts src/main/ae-artifact.test.ts --timeout 20000` from `packages/desktop` for packaging, user-install, and public CLI capability checks.
 
-The manual macOS workflow uses `CM_UNSIGNED=1`. It validates copying the DMG app into a disposable directory under the user's home, private executable availability, repeated replacement with exactly one immediately previous backup and stale-file removal, restoration of read-only bundle-root modes and pruning of older read-only backups, reinstallation after removal, and cleanup without system-wide installation. It uploads only the DMG. The default `publish=false` does not publish a release; `publish=true` explicitly publishes after validation.
-
-These checks do not prove Gatekeeper acceptance, Finder launch, or a WPP-backed request. Before distributing a signed build, test on the intended standard-user Mac: install into `~/Applications`, launch after ejecting the DMG, complete SSO, send a prompt, restart, and confirm no administrator installation prompt or public CLI dependency. Verify the signed app and notarization with macOS tooling. Native checks cannot run on Linux or Windows development hosts.
+The manual macOS workflow signs and notarizes the installer, checks app copying and replacement on a standard-user account, and uploads the DMG, ZIP, and updater metadata as workflow artifacts. Release publication is a separate opt-in in that workflow.

@@ -1,44 +1,29 @@
 {
   "name": "@cookiemonster/cm-v2",
-  "version": "2.2.5",
+  "version": "2.4.5",
   "private": true,
   "type": "module",
   "scripts": {
     "build": "bun script/build.ts",
-    "typecheck": "tsgo --noEmit",
-    "test": "bun test"
+    "typecheck": "bun check --no-script",
+    "test": "bun run build && bun test"
   },
   "dependencies": {
-    "@opencode/server": "2.2.5",
-    "@opencode/core": "2.2.5",
-    "@opencode/client": "2.2.5",
-    "@opencode/plugin": "2.2.5",
-    "@opencode/schema": "2.2.5",
-    "@opencode/util": "2.2.5",
-    "effect": "4.0.6",
-    "@opencode/ai": "2.2.5",
-    "@opencode/protocol": "2.2.5",
-    "@opencode/pty": "0.4.0",
-    "@effect/platform-node": "4.0.6",
-    "@effect/platform-node-shared": "4.0.6",
-    "@effect/opentelemetry": "4.0.6",
-    "redis": "6.3.1",
-    "zod": "4.1.8"
+    "@opencode/client": "workspace:*",
+    "@opencode/core": "workspace:*",
+    "@opencode/plugin": "workspace:*",
+    "zod": "catalog:",
+    "@opencode/util": "workspace:*",
+    "effect": "catalog:"
   },
   "devDependencies": {
     "@types/bun": "catalog:",
     "@types/node": "catalog:",
-    "@typescript/native-preview": "catalog:"
+    "@typescript/native": "catalog:",
+    "@tsconfig/bun": "catalog:"
   },
   "exports": {
-    "./server": {
-      "types": "./src/runtime.ts",
-      "import": "./dist/runtime.js"
-    },
-    "./wpp-plugin": "./dist/wpp-plugin",
+    "./wpp-plugin": "./dist/wpp-plugin/server.js",
     "./ae-plugin": "./dist/ae-plugin/server.js"
-  },
-  "files": [
-    "dist"
-  ]
+  }
 }

@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto"
 import { app, BrowserWindow, dialog, type WebContents } from "electron"
-import { nativeT } from "../native-translations"
+import { nativeT } from "../native/translations"
 import { loginEntry, loginEntryAvailable } from "../browser/login-entry"
 import { mergeLogins } from "../browser/import-data"
 import { initializeVaultLocking, vaultAccess } from "../browser/vault-session"

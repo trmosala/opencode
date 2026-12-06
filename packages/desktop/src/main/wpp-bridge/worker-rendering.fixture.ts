@@ -5,7 +5,8 @@ import { join } from "node:path"
 import { app, BrowserWindow } from "electron"
 import { createWorkerWindow } from "./session"
 import { observeWorkerWindow, writeWorkerLog } from "./worker-logging"
-import { initLogging } from "../logging"
+import log from "electron-log/main.js"
+import { setWorkerLogWriter } from "./worker-logging"
 
 const directory = process.env.CM_WPP_WORKER_FIXTURE_DIR
 if (!directory) throw new Error("CM_WPP_WORKER_FIXTURE_DIR is required")
@@ -37,7 +38,10 @@ const wait = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, 
 
 async function run() {
   await app.whenReady()
-  initLogging()
+  log.initialize({ preload: false })
+  setWorkerLogWriter((id, event, details, level = "info") => {
+    log.scope(`wpp-worker-${id}`)[level](event, details)
+  })
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve))
   const address = server.address()
   if (!address || typeof address === "string") throw new Error("Missing fixture server address")

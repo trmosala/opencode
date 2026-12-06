@@ -7,30 +7,20 @@
   "type": "module",
   "license": "MIT",
   "exports": {
-    ".": "./src/plugin.ts",
-    "./protocol": "./src/protocol.ts",
-    "./port": "./src/port.ts",
-    "./tools": "./src/tools.ts",
-    "./v2": "./src/v2.ts",
-    "./server": "./dist/plugin-v2.mjs"
+    "./server": "./dist/server.js"
   },
   "scripts": {
-    "build": "bun build src/plugin.ts --outfile dist/plugin.mjs --target node --format esm && bun build src/v2.ts --outfile dist/plugin-v2.mjs --target node --format esm",
-    "typecheck": "tsgo --noEmit",
-    "test": "bun test"
+    "build": "bun script/build.ts",
+    "typecheck": "bun check --no-script"
   },
   "dependencies": {
-    "@opencode-ai/plugin": "workspace:*",
-    "typescript": "catalog:",
     "zod": "catalog:"
   },
   "devDependencies": {
-    "@opencode/client": "2.2.5",
-    "@opencode/plugin": "2.2.5",
-    "@opencode/server": "2.2.5",
+    "@opencode/plugin": "workspace:*",
     "@tsconfig/bun": "catalog:",
     "@types/bun": "catalog:",
-    "@typescript/native-preview": "catalog:",
-    "effect": "4.0.6"
+    "@types/node": "catalog:",
+    "@typescript/native": "catalog:"
   }
 }
