@@ -4,7 +4,7 @@ import { join } from "node:path"
 import { app, BrowserWindow, dialog } from "electron"
 import { createVaultAccess } from "../browser/vault-access"
 import { inspectOktaPasswordScript, WPP_OKTA_ORIGIN } from "./okta-login-form"
-import { nativeT } from "../native-translations"
+import { nativeT } from "../native/translations"
 
 // Isolate mocks of native dialogs/OS verification/storage from the desktop suite.
 // Field safety is exercised separately in a real Electron isolated-world fixture.

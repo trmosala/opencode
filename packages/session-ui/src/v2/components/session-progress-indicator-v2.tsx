@@ -1,18 +1,16 @@
-import { Loading } from "@opencode-ai/ui/loading"
-import { splitProps, type ComponentProps } from "solid-js"
+import { type ComponentProps } from "solid-js"
+import { Spinner } from "@opencode/ui/spinner"
 import "./session-progress-indicator-v2.css"
 
-export function SessionProgressIndicatorV2(props: ComponentProps<"svg">) {
-  const [local, rest] = splitProps(props, ["class", "classList", "width", "height"])
+// The app's one activity spinner, shared by the activity chip, subagent rows, task cards and loading tabs.
+export function SessionProgressIndicatorV2(props: ComponentProps<typeof Spinner>) {
   return (
-    <Loading
-      {...rest}
-      class={local.class}
-      classList={local.classList}
-      width={local.width ?? 16}
-      height={local.height ?? 16}
+    <Spinner
+      {...props}
+      width={props.width ?? 16}
+      height={props.height ?? 16}
       data-component="session-progress-indicator-v2"
-      aria-hidden={rest["aria-hidden"] ?? "true"}
+      aria-hidden={props["aria-hidden"] ?? "true"}
     />
   )
 }

@@ -8,7 +8,11 @@ export type WppAuthState = {
   loginVisible: boolean
 }
 
+export type WppChatMode = "assistant" | "agent"
+
 export type WppAuthPlatform = {
+  chatMode: () => Promise<WppChatMode>
+  setChatMode: (mode: WppChatMode) => Promise<{ mode: WppChatMode; busy: boolean }>
   state: Accessor<WppAuthState>
   check: () => Promise<WppAuthState>
   toggleLogin: () => Promise<void>

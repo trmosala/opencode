@@ -1,7 +1,7 @@
+import { randomUUID } from "node:crypto"
 import type { Plugin } from "@opencode/plugin/promise/plugin"
 
-const runtimeID = process.env.CM_V2_RUNTIME_ID ?? ""
-if (!runtimeID) throw new Error("CookieMonster runtime identity is unavailable")
+const runtimeID = (process.env.CM_V2_RUNTIME_ID ??= randomUUID())
 
 export default {
   id: "cookiemonster.wpp",

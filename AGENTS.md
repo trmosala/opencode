@@ -1,9 +1,34 @@
-- To regenerate the legacy JavaScript SDK, run `./packages/sdk/js/script/build.ts`.
-- After changing the public Protocol or Server `HttpApi`, run `bun run generate` from `packages/client`. Do not edit `src/generated` or `src/generated-effect` directly.
-- Keep runtime dependencies directed from Schema to Core and Protocol, then from Core and Protocol to Server. Client runtime code may depend on Schema and Protocol but never Core or Server; `sdk-next` composes Client, Core, and Server.
-- The default branch in this repo is `dev`.
-- Local `main` ref may not exist; use `dev` or `origin/dev` for diffs.
-- Adding a dependency: `bunfig.toml` sets `minimumReleaseAge` (3 days), so a just-published package version is skipped by the installer until it is 3 days old unless its name is in `minimumReleaseAgeExcludes`.
+- After changing the public Protocol or Server `HttpApi`, run `bun run generate` from `packages/client`. Do not edit generated client files directly.
+- Keep runtime dependencies directed from Schema to Core and Protocol, then from Core and Protocol to Server. Client runtime code may depend on Schema and Protocol but never Core or Server; `sdk` composes Client, Core, and Server.
+- This repository does not use Changesets. Do not add `.changeset` files; follow the existing release workflow instead.
+- The default branch is `dev`. Base branches and worktrees on `origin/dev`, target PRs at `dev`, and diff against `origin/dev` unless told otherwise.
+
+## Live TUI Testing
+
+- Run `bun run dev:live` from a development worktree to test its TUI against the currently elected `opencode` background server and live sessions.
+- Pass a directory after the script when needed, for example `bun run dev:live /path/to/project`.
+- The script discovers the server with `opencode service status`, injects its private local credential from `opencode service get password`, and uses the `dev` TUI storage channel so tabs and other client-local state match the installed client.
+- Prefer `dev:live` over plain `bun run dev` for this workflow. An implicit managed-service connection may replace the live server when the worktree client version differs; explicit `--server` warns and continues without replacing it.
+
+## Live Desktop Diagnostics
+
+- When attaching Playwright to a running desktop app, use `chromium.connectOverCDP(endpoint, { noDefaults: true })`.
+- Without `noDefaults`, Playwright applies light-mode media emulation during attachment. An app following the system theme then flashes light until the connection closes. The option also preserves the existing focus and other media preferences.
+- Do not emulate a color scheme or reduced-motion preference on the user's live window unless explicitly requested; use an isolated test context for those scenarios.
+
+## TUI Stories
+
+- When a user asks for a TUI story, add a fixture-driven story under `packages/tui/src/feature-plugins/system/storybook` and register it in `index.tsx`.
+- Render the real production component rather than a visual copy. Keep submissions and other side effects local to the story so it is safe to explore repeatedly.
+- Expose the meaningful state dimensions through story keybindings and list them in `StoryFooter`; include a reset command when combinations can leave the fixture in a confusing state.
+- Run a specific story with `OPENCODE_STORY=<story-id> bun run dev:live` from the development worktree, and exercise narrow and wide terminal sizes when layout is relevant.
+
+## TUI Theme Tokens
+
+- Choose theme tokens by semantic role, not by their current color. Do not use raw `theme.hue` values or borrow an unrelated semantic token to achieve a preferred appearance.
+- Use `text.feedback` and `background.feedback` only for outcome or status feedback such as errors, warnings, success messages, and informational messages. Use `formfield` states for form-control text, ordinals, and selection markers, and `action` states for actions.
+- If the theme does not expose a token for the required semantic role, extend the theme schema, defaults, resolution, and types with that role before using it in a component. Do not repurpose the nearest-looking existing token.
+- When changing the public theme token surface, verify the built-in light and dark defaults and the custom-theme fallback path in addition to the affected TUI component.
 
 ## Branch Names
 
@@ -15,22 +40,32 @@ Examples: `session-recovery`, `fix-scroll-state`, `regenerate-sdk`.
 
 Use conventional commit-style messages and PR titles: `type(scope): summary`.
 
-Valid types are `feat`, `fix`, `docs`, `chore`, `refactor`, and `test`. Scopes are optional; use the affected package or area when helpful, e.g. `core`, `opencode`, `tui`, `app`, `desktop`, `sdk`, or `plugin`.
+Valid types are `feat`, `fix`, `docs`, `chore`, `refactor`, and `test`. Scopes are optional and must be a single `[a-zA-Z0-9-]+` package or area name (for example `core`, `opencode`, `tui`, `app`, `desktop`, `sdk`, or `plugin`). Do not use comma-separated or multi-package scopes such as `feat(app,desktop):` — pick the primary package or omit the scope.
 
 Examples: `fix(tui): simplify thinking toggle styling`, `docs: update contributing guide`, `chore(sdk): regenerate types`.
+
+## Pull Requests
+
+- Before opening or updating a PR, load the `pull-request` skill in `.opencode/skills/pull-request`.
+- Always use `.github/pull_request_template.md` verbatim, keeping all five required `###` headings (`### Issue for this PR`, `### Type of change`, `### What does this PR do?`, `### How did you verify your code works?`, `### Checklist`), checking at least one `Type of change` box and both `Checklist` boxes. Keep the write-up brief.
+- `fix`, `chore`, and `test` PRs must reference an existing issue (`Closes #<number>` or `Fixes #<number>`) under `### Issue for this PR`; `feat`, `docs`, and `refactor` PRs are exempt.
+- Keep each PR focused on one logical change. Split large or multi-feature diffs before opening; review automation closes oversized multi-feature PRs.
+- For UI changes, include before/after screenshots or a short recording when practical.
 
 ## Style Guide
 
 ### General Principles
 
 - Keep things in one function unless composable or reusable
+- Validate unknown values once at the boundary that owns them. Pass typed values inward instead of repeating `typeof value === "object"` and property-existence checks. Do not defensively revalidate values already guaranteed by a schema, constructor, or internal type.
 - Do not extract single-use helpers preemptively. Inline the logic at the call site unless the helper is reused, hides a genuinely complex boundary, or has a clear independent name that improves the caller.
+- Before adding complexity for a speculative or vanishingly unlikely race or security edge case, explain the concrete failure mode, likelihood, and complexity cost to the user and get their buy-in. Do not silently expand scope for theoretical robustness.
 - Avoid `try`/`catch` where possible
 - Avoid using the `any` type
 - Use Bun APIs when possible, like `Bun.file()`
 - Rely on type inference when possible; avoid explicit type annotations or interfaces unless necessary for exports or clarity
 - Prefer functional array methods (flatMap, filter, map) over for loops; use type guards on filter to maintain type inference downstream
-- In `src/config`, follow the existing self-export pattern at the top of the file (for example `export * as ConfigAgent from "./agent"`) when adding a new config module.
+- In `src/config`, follow the existing self-export pattern at the top of the file (for example `export * as ConfigAgent from "./agent.js"`) when adding a new config module.
 - In Effect generators, bind services to named variables before calling methods. Do not use nested service yields such as `yield* (yield* Foo.Service).bar()`.
 
 Reduce total variable count by inlining when a value is only used once.
@@ -60,8 +95,9 @@ const { a, b } = obj
 ### Imports
 
 - Never alias imports. Do not use `import { foo as bar } from "..."` or renamed imports like `resolve as pathResolve`.
+- Never use type-position `import("...")` references such as `Schema.declare<import("@opencode/plugin/effect/plugin").Plugin["effect"]>`. Only when two imports genuinely collide on a name and no other option exists, an aliased type import (`import type { Plugin as PluginDefinition } from "..."`) is permitted as a last resort — still strongly preferred not to.
 - Never use star imports. Do not use `import * as Foo from "..."` or `import type * as Foo from "..."`.
-- If a namespace-style value is needed, import the module's own exported namespace by name, for example `import { Project } from "@opencode-ai/core/project"`, then reference `Project.ID`.
+- If a namespace-style value is needed, import the module's own exported namespace by name, for example `import { Project } from "@opencode/core/project"`, then reference `Project.ID`.
 - Prefer dynamic imports for heavy modules that are only needed in selected code paths, especially in startup-sensitive entrypoints. Destructure dynamic import bindings near the top of the narrowest scope that needs them so they read like normal imports. Avoid inline chains such as `await import("./module").then((mod) => mod.value())` or `(await import("./module")).value()`. Keep branch-specific imports inside the branch that needs them to preserve lazy loading.
 
 ### Variables
@@ -139,37 +175,63 @@ const table = sqliteTable("session", {
 })
 ```
 
+### Experimental API
+
+- An experimental endpoint lives at `/api/experimental/<group>/...`, its OpenAPI identifier is `experimental.<group>.<method>`, and it lands in the SDK as `client.experimental.<group>.<method>`. Its description says "Experimental: may change without compatibility guarantees."
+- `packages/protocol/test/experimental-identifiers.test.ts` enforces the path and identifier match in both directions; the SDK namespace follows from the path.
+- An experimental field or parameter on a stable endpoint goes under an `experimental` key (`experimental.<name>`), the same way config does (`config.experimental.*`).
+- New endpoints and new default behaviors start experimental.
+- To graduate one, move the route out of `/api/experimental`, drop the `experimental.` prefix, and note it in `CHANGELOG.md`.
+- Experimental HTTP routes change without aliases: rename or remove the route, then update the callers.
+- A breaking move of shipped SDK or plugin API (including moving it under `experimental`) keeps the old path and type names as deprecated aliases of the new ones until the next minor, each marked `@deprecated` with the replacement and "Removed in the next minor". Generated SDK moves get them from the codegen (`compile(..., { aliases: true })` in `packages/client/script/generate.ts`), not by hand.
+- Experimental plugin hooks are named `experimental.*` (`experimental.ws.handshake`).
+
+### Feature Flags
+
+- When you open a PR, decide whether the change needs a flag: new user-visible behavior, risky core changes, and anything not ready to release get one; fixes, refactors, docs and tests do not.
+- Gate risky behavior, or behavior that lands over several PRs, with a key and a description in `packages/schema/src/config/flag.ts`, and read it with `Flag.enabled("<key>")` from `@opencode/core/flag`.
+- Flags default to on in local and dev builds and off in releases, except `optInOnly` flags (such as `todo`), which require an explicit `OPENCODE_FLAGS=<key>` or `experimental.<key>: true` in every build.
+- Say in the PR body which flag guards the change. The reserved switches `OPENCODE_FLAGS=all` and `experimental.all_flags: true` skip opt-in-only flags; use `all,-<key>` or `experimental.<key>: false` to opt out within the respective source.
+- Ship a feature by deleting its flag and the checks that read it.
+
 ## Testing
 
 - Avoid mocks as much as possible, you shouldn't be using globalThis.\* at all unless it's the only option.
 - Test actual implementation, do not duplicate logic into tests
-- Tests cannot run from repo root (guard: `do-not-run-tests-from-root`); run from package dirs like `packages/opencode`.
+- Tests cannot run from repo root (guard: `do-not-run-tests-from-root`); run from package directories such as `packages/core`.
+- Before writing or changing tests, read the matching skill in `.opencode/skills`: `unit-tests` (bun test), `tui-tests` (OpenTUI renderer tests), `app-e2e-tests` (Playwright in `packages/app/e2e`) or `component-tests` (Playwright on Lab pages, `packages/lab`). They cover what has made tests slow or flaky in CI.
 
-## Type Checking
+## Checks
 
-- Always run `bun typecheck` from package directories (e.g., `packages/opencode`), never `tsc` directly. Root `bun run typecheck` runs `turbo typecheck` across every package. The desktop package's `typecheck` is `tsgo -b` (TS native preview), not `tsc`.
+- Run `bun run check` from the repository root as the canonical full lint and type-check verification.
+- When changing files in GUI packages (`packages/app`, `packages/desktop`, `packages/gui-plugins`, `packages/plugin/src/gui`, `packages/ui`, `packages/session-ui`), also run `bun run lint:changed`. `bun run check` does not run it, while CI's `typecheck` job runs `bun run lint:changed HEAD^1` and fails on warn-level `anti-slop` oxlint diagnostics.
+- During focused iteration, run `bun typecheck` from the affected package directory (for example, `packages/core`). Never run `tsc` directly.
+- Local `typecheck` scripts use `bun check`. CI and package publishing run `typecheck:tsc`, which uses the official TypeScript compiler (`@typescript/native`). When the two disagree, `tsc` is the source of truth; reproduce with `bun run typecheck:tsc` from the package directory.
+- `bun check` aims to match TypeScript 7.1, not the `7.0.2` that `process.versions.typescript` reports (oven-sh/bun#46536). When `bun check` and `tsc` from the pinned `@typescript/native` report different errors, file a minimal, dependency-free repro at https://github.com/oven-sh/bun/issues, with the output of both. `bun check` writes no declaration files, so declaration-emit errors such as TS5088 or TS2883 are expected to appear only in `tsc`; do not report those.
 
-## Linting
+## Plugin Loading
 
-- Run oxlint from the repo root only: `bun run lint` (bare `oxlint`). `.oxlintrc.json` sets `options.typeAware`, which oxlint accepts only in the root config, so invoking `oxlint`/`bunx oxlint` from inside a package fails with a config-parse error. To scope, pass a path from root: `oxlint packages/desktop/src/main/wpp-bridge`.
-- Root `bun run lint` walks the whole repo and can take minutes; scope it to a path when iterating.
+- Plugins load asynchronously. Server handlers never wait for them (`Plugin.awaitActivation`), never retry until something appears, and never turn slow plugins into a timeout or 503. This applies to reads and to actions such as `generate.*`, `rpc.call`, `vcs.init` and `websearch.query`.
+- The server answers with what is loaded now: lists may be empty or partial on a cold Location, and an action whose model, provider or RPC hasn't loaded yet fails with not-found. That is expected, not a bug to fix on the server.
+- Clients are responsible for making sure what they need is loaded before they call. Long-lived clients refresh on the matching `*.updated` event (`model.updated`, `agent.updated`, `skill.updated`, `integration.updated`, `plugin.updated`, ...). One-shot clients (CLI commands, ACP, SDK callers) wait on their side, for example by polling `plugin.list` or the entry they need. See `packages/cli/src/services/plugin-startup.ts`.
+- Running the hooks that are registered and waiting for their result is fine (for example `hooks.trigger("session", "http.request", ...)`). What is not allowed is waiting for plugins to load first: if the plugin that adds a hook hasn't loaded yet, the call runs without that hook.
 
-## V2 Session Core
+## Session Core
 
-- Keep durable prompt admission separate from model execution. `SessionV2.prompt(...)` admits one durable `session_input` row before scheduling advisory `SessionExecution.wake(sessionID)` unless `resume: false` requests admit-only behavior. The serialized runner promotes admitted inputs into visible user messages at safe boundaries.
-- Reusing a Session ID adopts the existing Session. Reusing a prompt message ID reconciles an exact retry only when Session, prompt, and delivery mode match; conflicting reuse fails. Historical projected prompts lazily synthesize promoted inbox records during exact retry.
-- Keep `SessionExecution` process-global and Session-ID based. Its local implementation owns the process-local Session coordinator and discovers placement through `SessionStore` plus `LocationServiceMap.get(session.location)` only when a drain starts; no layer should take a Session ID. V2 interruption targets the active process-local ownership chain for that Session; idle or missing interruption is a no-op.
+- Keep durable events minimal: record irreducible new facts and do not repeat state derivable by folding the ordered aggregate history. Enrich projections and read models with previous or derived state when consumers need self-contained views.
+- Keep durable prompt admission separate from model execution. `Session.prompt(...)` publishes `session.inbox.enqueued`, whose projection inserts one durable `session_inbox` row, before scheduling advisory `SessionExecution.wake(sessionID)` unless `resume: false` requests admit-only behavior. Delivery publishes `session.inbox.delivered`; its projection consumes the inbox row and inserts the visible message in the same transaction. `session_inbox` stores only unconsumed work.
+- Reusing a Session ID adopts the existing Session. Reusing a user or synthetic inbox item ID is idempotent when Session and type match: the first admission wins and the retried payload, metadata, and delivery mode are ignored, whether the item is still pending or already delivered (reconciled from the projected message without retained enqueue history). Cross-Session or cross-type reuse fails. Control items keep their operation-specific conflict behavior.
+- Keep `SessionExecution` process-global and Session-ID based. Its local implementation owns the process-local Session coordinator and discovers placement through `SessionStore` plus `LocationServiceMap.get(session.location)` only when a drain starts; no layer should take a Session ID. Interruption targets the active process-local ownership chain for that Session; interruption of a known but idle or locally unowned Session is a no-op, while the public API rejects an unknown Session.
 - Keep `SessionRunner`, model resolution, tool registry, permissions, and filesystem Location-scoped. Omitted `Location.workspaceID` means implicit-local placement; explicit workspace identity remains reserved for future placement semantics.
-- Preserve one explicit `llm.stream(request)` call per provider turn and reload projected history before durable continuation. Do not bridge through legacy `SessionPrompt.loop(...)` or delegate orchestration to an in-memory tool loop.
-- Keep local Session drains process-local until clustering is implemented. `SessionRunCoordinator` joins explicit same-Session resumes, coalesces prompt wakeups, and allows different Sessions to run concurrently. Advisory wakes drain eligible durable inbox rows only; post-crash continuation recovery requires a separate explicit design before it may retry provider work. A drain has no durable identity or transcript boundary.
-- File-backed local databases use `SessionOwnership.withLock` around the entire V1 run/shell and V2 runner drain, including tool settlement. Locks live beside the canonical database file, independent of `XDG_STATE_HOME`, and exclude other patched local backends for the same Session. Existing same-process coalescing and process-local interruption remain. Waiting is cancellable and times out after five minutes. Stale locks are reclaimed only after the local owner process is confirmed dead; unknown ownership fails closed. Lock recovery does not schedule provider work. In-memory/test databases, separate databases, unpatched backends and distributed or cross-OS execution are outside this exclusion guarantee.
-- Keep delivery vocabulary explicit. Prompts steer by default and promote at the next safe provider-turn boundary while the current drain requires continuation. An explicit `queue` input remains pending until the Session would otherwise become idle; promote one queued input at that boundary, then reevaluate continuation before promoting another. Promoting any new user input resets the selected agent's provider-turn allowance; a batch of steers resets it once.
-- Keep EventV2 replay owner claims separate from clustered Session execution ownership.
-- Keep the System Context algebra, registry, and built-ins in `src/system-context`; keep Context Source producers with their observed domains, and keep Session History selection plus Context Epoch persistence Session-owned.
+- Each step is one explicit `llm.stream` call that continues from reloaded history. Do not add an in-memory tool loop.
+- Keep local Session drains process-local until clustering is implemented. `SessionRunCoordinator` joins explicit same-Session resumes, coalesces prompt wakeups, and allows different Sessions to run concurrently. A write-ahead execution claim marks a process-local busy period for restart recovery: terminal completion, failure, or user interruption releases it, while shutdown interruption and process death preserve it. Startup recovery resumes claimed Sessions with durable per-execution attempt accounting. Running subagent Jobs own recovery of the children they represent. The claim is a recovery marker, not clustered ownership, fencing, or an exactly-once guarantee.
+- Keep delivery vocabulary explicit. Prompts steer by default. At safe step boundaries, steered compaction takes priority up to the first steered move control; other steers retain enqueue order. At an idle boundary, steers take priority; otherwise exactly one queued item delivers before the runner reevaluates continuation. Inbox items may be cancelled or changed between queue and steer before delivery. Promoting new user input resets the selected agent's step allowance; a batch of steers resets it once.
+- One step is one logical LLM call; its durable record covers only the model-visible span. Do not write "provider turn", and do not use bare "turn" for a single call: "turn" is reserved for the future assistant-turn unit containing all steps from prompt promotion until the session would go idle.
+- Keep event replay ownership separate from clustered Session execution ownership.
 
 ## CookieMonster Desktop (this fork)
 
-This repo adds an Electron desktop shell ("CookieMonster") on top of upstream OpenCode. Bun 1.3+ workspaces + Turborepo; lockfile `bun.lock`; lint = oxlint, format = Prettier (no semicolons, 120 cols).
+This repo adds an Electron desktop shell ("CookieMonster") on top of upstream OpenCode. Bun 1.4.4 workspaces + Turborepo; lockfile `bun.lock`; lint = oxlint, format = Prettier (no semicolons, 120 cols).
 
 **Distribution:** CookieMonster is internal Ogilvy One tooling built on WPP's own AI platform with employees' own SSO. Builds ship to the public `trmosala/opencode` repo only.
 
@@ -179,26 +241,26 @@ Key packages beyond the upstream core:
 
 - `packages/desktop` — Electron shell: `src/main`, `src/preload`, `src/renderer`. Hosts the WPP bridge.
 - `packages/app` — shared Solid.js UI (session layout, prompt input, browser panel) used by web and desktop.
-- `packages/cm-browser` — `@cookiemonster/cm-browser`, a CookieMonster-only OpenCode **plugin** that exposes the embedded browser panel to the agent as tools. Private workspace package, bundled to `dist/plugin.mjs`. It runs inside the OpenCode sidecar, not the WPP bridge — see "Agent browser tools" below.
+- `packages/cm-browser` — `@cookiemonster/cm-browser`, a CookieMonster-only OpenCode **plugin** that exposes the embedded browser panel to the agent as tools. Private workspace package, bundled to `dist/server.js`. It runs inside the OpenCode sidecar, not the WPP bridge — see "Agent browser tools" below.
 
 Common commands:
 
 ```bash
-bun dev                 # OpenCode CLI (packages/opencode); `bun dev <dir>`, `bun dev serve` (:4096)
-bun run dev:desktop     # Electron app (electron-vite dev)
+bun dev                 # OpenCode CLI (packages/cli); `bun dev <dir>`, `bun dev serve` (:4096)
+CM_BRAND=1 bun run dev:desktop   # CookieMonster desktop
 bun run dev:web         # web UI (needs a server running)
 bun run lint            # oxlint (root only)
 
-O1_CODE_SHOW_WORKERS=1 bun run dev:desktop            # same, with the hidden WPP worker tabs visible
+CM_BRAND=1 O1_CODE_SHOW_WORKERS=1 bun run dev:desktop            # same, with the hidden WPP worker tabs visible
 cd packages/desktop && bun test src/main/wpp-bridge/  # the WPP bridge test suite
 ```
 
-Desktop packaging targets macOS only (from `packages/desktop`): `CM_BRAND=1 bun run build` then `CM_BRAND=1 bun run package:mac`. **Always set `CM_BRAND=1`** so the artifact ships as `CookieMonster` (appId `com.ogilvy.cookiemonster`, auto-updating from `trmosala/opencode` GitHub releases) rather than an unbranded OpenCode build. Releases are built manually, not in CI. The updater only runs in packaged builds with `OPENCODE_CHANNEL=prod`, and macOS only accepts signed updates (`CM_UNSIGNED=0`). Set `CM_VERSION=<base>-cm.<N>` (for example `1.18.34-cm.3` for `_03`) at package time, because electron-updater ignores `+build` metadata. Example: `OPENCODE_CHANNEL=prod CM_BRAND=1 CM_UNSIGNED=0 bun run build && OPENCODE_CHANNEL=prod CM_BRAND=1 CM_UNSIGNED=0 CM_VERSION=1.18.34-cm.3 bun run package:mac`, then `gh release create cookiemonster-v1.18.34_03 --latest dist/latest-mac.yml dist/*.zip dist/*.blockmap dist/*.dmg`. Installed apps read the release marked Latest, so it must include `latest-mac.yml`. Branded macOS packaging emits app-only `.dmg` and `.zip` artifacts for `~/Applications/CookieMonster.app`, with no PKG or public CLI registration. The DMG uses the existing **Install for My User** flow; internal sidecars remain bundled. Set `CM_UNSIGNED=0` for signed local builds with Developer ID and notarization credentials configured. Windows/Linux code remains for upstream compatibility but is no longer a CookieMonster release target. See `packages/desktop/SYSTEM_CLI.md`.
+Desktop packaging targets macOS only (from `packages/desktop`): `CM_BRAND=1 bun run build` then `CM_BRAND=1 bun run package:mac`. **Always set `CM_BRAND=1`** so the artifact ships as `CookieMonster` (appId `com.ogilvy.cookiemonster`, auto-updating from `trmosala/opencode` GitHub releases) rather than an unbranded OpenCode build. Releases are built manually, not in CI. The updater only runs in packaged builds with `OPENCODE_CHANNEL=prod`, and macOS only accepts signed updates (`CM_UNSIGNED=0`). Set `CM_VERSION=<base>-cm.<N>` (for example `1.18.34-cm.3` for `_03`) at package time, because electron-updater ignores `+build` metadata. Example: `OPENCODE_CHANNEL=prod CM_BRAND=1 CM_UNSIGNED=0 bun run build && OPENCODE_CHANNEL=prod CM_BRAND=1 CM_UNSIGNED=0 CM_VERSION=1.18.34-cm.3 bun run package:mac`, then `gh release create cookiemonster-v1.18.34_03 --latest dist/latest-mac.yml dist/*.zip dist/*.blockmap dist/*.dmg`. Installed apps read the release marked Latest, so it must include `latest-mac.yml`. Branded macOS packaging emits app-only `.dmg` and `.zip` artifacts for `~/Applications/CookieMonster.app`, with no PKG or public CLI registration. The DMG uses the existing **Install for My User** flow; internal sidecars remain bundled. Set `CM_UNSIGNED=0` for signed local builds with Developer ID and notarization credentials configured. Windows installers use the separate workflow described below. See `packages/desktop/SYSTEM_CLI.md`.
 
 ### First hour on this fork
 
-1. `bun install` at the repo root (Bun 1.3.14, per `packageManager`). Default branch is `dev`; local `main` may not exist.
-2. `O1_CODE_SHOW_WORKERS=1 bun run dev:desktop`. Seeing the worker tabs is the difference between debugging this bridge and guessing at it — without the flag every WPP window is hidden. The same toggle lives in the View menu.
+1. `bun install` at the repo root (Bun 1.4.4, per `packageManager`). Default branch is `dev`; local `main` may not exist.
+2. `CM_BRAND=1 O1_CODE_SHOW_WORKERS=1 bun run dev:desktop`. Seeing the worker tabs is the difference between debugging this bridge and guessing at it — without the flag every WPP window is hidden. The same toggle lives in the View menu.
 3. First launch pops a _visible_ WPP SSO window. Log in once; the `persist:wpp` partition keeps the session for every later headless worker.
 4. Send one prompt, then open `http://127.0.0.1:8787/status` for the bridge diagnostic page, and confirm the response carried `x-o1-code-response-source: network`. Anything else means the page recorder missed and a lower-fidelity path served the turn.
 5. `cd packages/desktop && bun test src/main/wpp-bridge/`. Tests cannot run from the repo root (guard: `do-not-run-tests-from-root`).
@@ -206,11 +268,11 @@ Desktop packaging targets macOS only (from `packages/desktop`): `CM_BRAND=1 bun 
 
 ### CI
 
-GitHub Actions is mostly disabled on `trmosala/opencode` (`disabled_manually`) and `dev` has no required status checks. Verify locally before merging with `bun run verify` from the repo root: typecheck, every package's tests, the HttpApi exerciser and the app's Linux e2e suite. Core's ripgrep tests use a system `rg` when present, otherwise they download it from GitHub. Re-enable a workflow with `gh workflow enable <name> -R trmosala/opencode`.
+GitHub Actions is mostly disabled on `trmosala/opencode` (`disabled_manually`) and `dev` has no required status checks. Verify locally with `bun run typecheck` and `GITHUB_ACTIONS=false bun turbo test --concurrency=3` from the repo root. Core's ripgrep tests use a system `rg` when present, otherwise they download it from GitHub. Re-enable a workflow with `gh workflow enable <name> -R trmosala/opencode`.
 
 `.github/workflows/cookiemonster-desktop.yml` (currently disabled) is the macOS-only CookieMonster installer pipeline: manual dispatch only (private repo on the Actions Free plan, and macOS minutes bill at 10x), with `CM_BRAND=1`, `CM_UNSIGNED=1`, and `OPENCODE_CHANNEL=prod`. Branded builds retain the private desktop sidecar without a public CLI, run non-root DMG copy/reinstall/removal checks, set `CM_VERSION=<base>-cm.<N>` from the `revision` input, upload the validated DMG plus the zip, zip blockmap and `latest-mac.yml` that auto-update reads (the DMG checksum in `latest-mac.yml` is refreshed after stapling), and disable upstream publishing. These checks do not cover Electron startup or WPP authentication. The default `publish=false` validates and uploads private workflow artifacts only; explicit `publish=true` publishes a `cookiemonster-v<version>_<revision>` release. Unsigned builds trigger Gatekeeper warnings. Every other workflow is inherited from upstream and unmodified.
 
-`.github/workflows/cookiemonster-windows.yml` is the Windows NSIS release path: manual dispatch only, `windows-2022`, `CM_BRAND=1`, `CM_UNSIGNED=1`, `OPENCODE_CHANNEL=prod`. It checks out an **existing** `cookiemonster-v<version>_<revision>` tag (must already exist as a GitHub release), packages `bun run package:win --x64`, smoke-checks the unpacked app, and uploads `cookiemonster-win-x64.exe`, `.blockmap`, and `latest.yml` onto that release. Enable with `gh workflow enable cookiemonster-windows -R trmosala/opencode`, then `gh workflow run cookiemonster-windows -R trmosala/opencode -f tag=cookiemonster-v2.2.5_04`. Unsigned only (no Windows code-signing secrets in this fork).
+`.github/workflows/cookiemonster-windows.yml` is the Windows NSIS release path: manual dispatch only, `windows-2022`, `CM_BRAND=1`, `CM_UNSIGNED=1`, `OPENCODE_CHANNEL=prod`. It checks out an **existing** `cookiemonster-v<version>_<revision>` tag (must already exist as a GitHub release), packages `bun run package:win --x64`, checks the bundled CLI and resources in the unpacked app, and uploads `cookiemonster-win-x64.exe`, `.blockmap`, and `latest.yml` onto that release. Enable with `gh workflow enable cookiemonster-windows -R trmosala/opencode`, then `gh workflow run cookiemonster-windows -R trmosala/opencode -f tag=cookiemonster-v2.4.5_01`. Unsigned only (no Windows code-signing secrets in this fork).
 
 ### The WPP bridge (read multiple files to understand)
 
@@ -233,7 +295,7 @@ Capture pipeline (three layers, arbitrated — see `HANDOVER-wpp-dual-capture.md
 
 Concurrency: `SpawnGate` serializes heavy spawns through `O1_CODE_MAX_SPAWNS` (default 3). Idle pruning runs every 60 seconds. Unpinned scratch workers use 10 minutes; desktop-owned pinned tabs use the 4-hour `O1_CODE_PINNED_TTL_MS` backstop; non-desktop runtime-pinned tabs and subagents use the 5-minute `O1_CODE_SUBAGENT_TTL_MS` timeout. Busy workers are never idle-reaped. A CLI that resumes after idle pruning replays its full saved transcript into a fresh WPP chat. Discard, pruning and shutdown clear the retired workers' thread mirrors; late responses cannot recreate them. Another runtime opening the same Session never by itself causes a live worker to be retired.
 
-Auth: a job hitting auth-required calls `markAuthRequired` → fire-once `openWppLogin()` shows a _visible_ BrowserWindow for interactive SSO; the `persist:wpp` partition then keeps the session for subsequent headless workers. The login callback is wired from `main/index.ts` at boot.
+Auth: a job hitting auth-required calls `markAuthRequired` → fire-once `openWppLogin()` shows a _visible_ BrowserWindow for interactive SSO; the `persist:wpp` partition then keeps the session for subsequent headless workers. The login callback is wired from `main/wpp-bridge/desktop.ts` at boot.
 
 Serializer contract: `openaiCompat.mjs` translates the OpenCode session into the versioned `CM_REQUEST_V1` envelope defined by `proxy/protocol.mjs`. Preserve its instruction/tool/message structure; free-form `[system]` or tool-result framing makes the WPP backend treat the relay as prompt injection. The matching WPP-side instruction is versioned in `wpp-bridge/WPP_AGENT_SYSTEM_PROMPT.md` and must be installed on every routed agent before removing its legacy compatibility paragraph.
 
@@ -263,7 +325,7 @@ The four numbered files above are the spine. These carry the rest of the behavio
 
 **Cross-cutting**
 
-- `proxy/providerConfig.mjs` — seeds the `cookiemonster` provider, Figma MCP, a disabled Chrome DevTools debugging integration, and `lsp: true`. CM Browser is the default browser; `CM_CHROME_DEVTOOLS=1` explicitly enables Chrome debugging in the desktop sidecar. Existing MCP definitions, including explicit Chrome opt-ins, remain intact. Two delivery paths: an additive, idempotent merge into the user's `~/.config/opencode/opencode.json` (it refuses to rewrite a file it cannot parse, and strips the retired `o1-code` and `wpp` seeds), and `o1CodeConfigContent()` injected as `OPENCODE_CONFIG_CONTENT` into the bundled sidecar so a clean install sees the roster on its very first start. The advertised context limit (250k) is deliberately kept under `O1_CODE_MAX_PROMPT_CHARS` so OpenCode auto-compacts before the proxy hard-rejects a serialized prompt.
+- `proxy/providerConfig.mjs` — seeds the `cookiemonster` provider, Figma MCP, a disabled Chrome DevTools debugging integration, and `lsp: true`. OpenCode’s built-in browser is the default; `CM_CHROME_DEVTOOLS=1` explicitly enables Chrome debugging in the desktop sidecar. Existing MCP definitions, including explicit Chrome opt-ins, remain intact. Two delivery paths: an additive, idempotent merge into the user's `~/.config/opencode/opencode.json` (it refuses to rewrite a file it cannot parse, and strips the retired `o1-code` and `wpp` seeds), and `o1CodeConfigContent()` injected as `OPENCODE_CONFIG_CONTENT` into the bundled sidecar so a clean install sees the roster on its very first start. The advertised context limit (200k) is deliberately kept under `O1_CODE_MAX_PROMPT_CHARS` so OpenCode auto-compacts before the proxy hard-rejects a serialized prompt.
 - `proxy/tokenEstimate.mjs` + `contextMetrics.mjs` — the context-window gauge. `CHARS_PER_TOKEN = 3` is a deliberate over-estimate, because no tokenizer is reachable over an authenticated browser session; images are costed by real 28 px-patch visual tokens when header dimensions are readable, else a flat fallback. WPP's own conversation pill supersedes the heuristic where available — see `HANDOVER-wpp-token-counter.md`.
 - `proxy/logging.mjs` — per-run JSON logs (`O1_CODE_PROXY_LOG_DIR`, default `<cwd>/logs`; `O1_CODE_PROXY_LOGS=0` disables; payloads omitted unless `O1_CODE_PROXY_LOG_PAYLOADS=1`; rotation via `O1_CODE_PROXY_LOG_KEEP`). The log path and capture source come back as response headers `x-o1-code-proxy-log`, `x-o1-code-proxy-run-id`, and `x-o1-code-response-source` — read those first when triaging a bad turn.
 - `proxy/policy.mjs` — `redact()`, applied to every logged request and bridge result. `AGENT_CONTRACT` and `HARNESS_CONTRACT` in the same file are dead legacy prompt text with no importer; do not treat them as the live contract. The live contract is `WPP_AGENT_SYSTEM_PROMPT.md` plus `toolCallReminder.mjs`.
@@ -300,24 +362,8 @@ CM does not bundle [billion-context](https://github.com/ranxianglei/billion-cont
 - Do not also load it from `OPENCODE_CONFIG_CONTENT`: a global copy plus a bundled copy compresses twice.
 - Check routing in `~/.local/state/billion-context/bili.log`: `[window] model=CM_... source=plugin native=200000` means it sees the current window.
 
-### Agent browser tools (`packages/cm-browser`)
+### Desktop service and browser
 
-Two browser surfaces exist in this app; do not conflate them.
+Branded builds launch the upstream 2.4.5 CLI as a private loopback service. Its service registration is under the desktop profile, and it reopens the existing `.cm-v2.db` database. `src/main/service/cm-sidecar.ts` passes the WPP, browser, and After Effects plugins and provider configuration to that service. The WPP SSO BrowserWindow and its `persist:wpp` partition stay separate from the built-in browser used for general websites.
 
-- **Browser panel** (below) — what the _user_ sees and drives, plus the prompt context scraped out of it.
-
-CM Browser is first-class for agent browsing. `browser_create_tab` creates an immediately authorized blank agent tab, initializes transfer guarding, and reveals the panel. Agent-controlled lifecycle operations use standing task authority; plugin defaults respect explicit OpenCode ask/deny rules. User-created, restored and popup tabs remain private. Agent tabs share the persistent CM website logins. Take Over pauses the entire task's browser tools and replacement-tab creation until the user selects Resume agent. Keep those controls main-owned, and preserve session scoping, cancellation, stale refs and native settlement leases. Native `browser_*` tools live outside `execute`'s MCP catalog. Do not silently substitute Chrome or another browser, or bypass takeover. The desktop app must remain open, visible and on the task; background/minimized browsing is not implemented.
-
-- **`packages/cm-browser`** — what the _agent_ drives, as five OpenCode tools: `browser_read_state`, `browser_navigate`, `browser_click`, `browser_fill`, `browser_press_key`. Without `tabID`, read-state lists opted-in tabs; every page operation requires an explicit tab ID. Snapshot refs include the tab identity and a unique snapshot ID; cross-tab and stale refs are rejected. One main-owned Agent Access grant covers the selected native tab and its documents across origins. Supported page tools, screenshots, diagnostics and site actions require no further tool, receiving-origin, frame or capture approval. Cross-origin navigation retains the grant and invalidates old document refs. Revocation/global disable/close/owner replacement cancel pending work and suppress late disclosure. Other, reopened and recovered tabs start private; Vault access and unrelated OS capabilities remain separate. Screenshots disclose every visible pixel without redaction, and delivered content cannot be recalled.
-
-Wiring, because it is unusual: this is an OpenCode **plugin**, not proxy or extension code, so OpenCode owns the tools and this repo stays transport-only. `main/server.ts` `browserPluginEntry()` resolves `resources/cm-browser/plugin.mjs` when packaged (`<appPath>/../cm-browser/dist/plugin.mjs` in dev) and passes it through `o1CodeConfigContent()` into the sidecar's `OPENCODE_CONFIG_CONTENT`. The plugin runs inside the sidecar utility process and reaches main over `parentPort` `browser_request` messages (`src/port.ts`), which `main/browser/router.ts` executes. Main enforces tab grants and operation-specific supported capabilities because the sidecar cannot be trusted to enforce them. The legacy host allowlist is not an access prerequisite. `bun run build` in the package emits the bundle, and `packages/desktop/scripts/prebuild.ts` does it during desktop packaging.
-
-### Electron process split
-
-- `src/preload/index.ts` — context-isolated bridge; renderer reaches main only via `ipcRenderer.invoke` (file pickers, electron-store, server URL, WSL servers, updater, debug logs).
-- `src/main/index.ts` — app lifecycle, spawns the OpenCode sidecar child process, boots the WPP bridge, registers IPC handlers (`ipc.ts`).
-- `src/renderer/index.tsx` — builds the `platform` object (desktop pickers, electron-store storage, `browserPanel: true`) and mounts `packages/app`; connects to the sidecar over WebSocket and waits on a `serverReady` deferred before init.
-
-### Browser panel
-
-`packages/app/src/components/browser-panel/` renders the browser controls and reports viewport bounds through the typed preload API (only when `platform.browserPanel`). `packages/desktop/src/main/browser/tabs.ts` owns session-grouped `WebContentsView` tabs on `persist:cm-browser`, isolated from the app and WPP login. Tabs retain pages across switching/hiding; pop-ups become private tabs; explicit closure respects `beforeunload`. Main provides fixed selection, element-picker, and screenshot operations without arbitrary renderer JavaScript IPC. `browser-context.ts` formats captured context for the chat draft. See `packages/cm-browser/README.md` for limitations and the isolated native smoke test.
+OpenCode owns browser panes, link opening, session attachments, and website permission prompts. `packages/cm-browser` provides top-level aliases for supported operations and dispatches through the same browser tools. The legacy CookieMonster browser window, tab store, password UI and IPC transport are retired. The existing encrypted WPP Okta account store stays available from the WPP login window.

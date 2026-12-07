@@ -1,4 +1,8 @@
 import { isSessionNotFoundError, OpenCode } from "@opencode/client"
+import { readFile } from "node:fs/promises"
+import { Schema } from "effect"
+import { ManagedSkill } from "./managed-skill"
+import { ManagedSkills } from "./skills"
 import { dirname } from "node:path"
 import type { OpenCodeEvent, SessionInfo, SessionMessageInfo } from "@opencode/client"
 import type { Context } from "@opencode/plugin/promise/plugin"
@@ -24,16 +28,21 @@ type Request = {
 
 // Only the audited V1 surface used by the pinned AE artifact is exposed, with V2 admission semantics.
 export function aeClient(ctx: Context, projection: ReturnType<typeof aeProjection>) {
-  const transport = () => {
-    const url = process.env.CM_V2_FEATURE_URL
-    const password = process.env.CM_V2_FEATURE_PASSWORD
-    if (!url || !password) throw new Error("CookieMonster V2 transport is unavailable")
-    return { url, headers: { authorization: `Basic ${Buffer.from(`opencode:${password}`).toString("base64")}` } }
+  const client = async () => {
+    const file = process.env.CM_SIDECAR_REGISTRATION
+    if (!file) throw new Error("CookieMonster sidecar registration is unavailable")
+    const registration = z
+      .object({ url: z.url(), password: z.string().min(1), pid: z.number() })
+      .parse(JSON.parse(await readFile(file, "utf8")))
+    const url = new URL(registration.url)
+    if (registration.pid !== process.pid || url.protocol !== "http:" || url.hostname !== "127.0.0.1")
+      throw new Error("CookieMonster sidecar registration does not describe this process")
+    return OpenCode.make({
+      baseUrl: url.origin,
+      headers: { authorization: `Basic ${Buffer.from(`opencode:${registration.password}`).toString("base64")}` },
+    })
   }
-  const client = () => {
-    const connection = transport()
-    return OpenCode.make({ baseUrl: connection.url, headers: connection.headers })
-  }
+  const skills = new ManagedSkills(client, ctx)
   const options = (input: Request) => {
     if (input.query?.directory && input.query.directory !== ctx.location.directory)
       throw new Error("AE request belongs to another workspace")
@@ -44,25 +53,49 @@ export function aeClient(ctx: Context, projection: ReturnType<typeof aeProjectio
       .string()
       .min(1)
       .parse(input.path?.id ?? input.path?.sessionID)
-    const info = await client().session.get({ sessionID }, options(input))
+    const info = await (await client()).session.get({ sessionID }, options(input))
     if (info.location.directory !== ctx.location.directory) throw new Error("AE session belongs to another workspace")
     return info
   }
   const raw = async (input: Request, method: "GET" | "POST") => {
-    const connection = transport()
     options(input)
-    if (!/^\/skill\/(catalog|validate|review|create|manage|select)$/.test(input.url ?? ""))
-      throw new Error("Unsupported AE legacy route")
-    const url = new URL(input.url!, connection.url)
-    url.searchParams.set("directory", ctx.location.directory)
-    const response = await fetch(url, {
-      method,
-      headers: { ...connection.headers, "content-type": "application/json" },
-      ...(method === "POST" ? { body: JSON.stringify(input.body) } : {}),
-      signal: input.signal,
-    })
-    const data: unknown = await response.json()
-    return response.ok ? { data, response } : { error: data, response }
+    const directory = ctx.location.directory
+    const decode = Schema.decodeUnknownSync
+    try {
+      if (method === "GET" && input.url === "/skill/catalog") return { data: await skills.catalog(directory) }
+      if (method !== "POST") throw new Error("Unsupported AE legacy route")
+      switch (input.url) {
+        case "/skill/validate":
+          return { data: await skills.validate(directory, decode(ManagedSkill.Selection)(input.body)) }
+        case "/skill/review":
+          return { data: await skills.review(directory, decode(ManagedSkill.Draft)(input.body)) }
+        case "/skill/create":
+          return {
+            data: await skills.create(
+              directory,
+              decode(Schema.Struct({ ...ManagedSkill.Draft.fields, token: Schema.String }))(input.body),
+            ),
+          }
+        case "/skill/manage":
+          return { data: await skills.manage(directory, decode(ManagedSkill.Manage)(input.body)) }
+        case "/skill/select":
+          return {
+            data: await skills.select(
+              directory,
+              decode(
+                Schema.Struct({
+                  sessionID: Schema.String,
+                  selected: Schema.Array(ManagedSkill.Selection).check(Schema.isMaxLength(100)),
+                }),
+              )(input.body),
+            ),
+          }
+        default:
+          throw new Error("Unsupported AE legacy route")
+      }
+    } catch (error) {
+      return { error: { message: error instanceof Error ? error.message : String(error) } }
+    }
   }
   return {
     session: {
@@ -100,11 +133,13 @@ export function aeClient(ctx: Context, projection: ReturnType<typeof aeProjectio
         return { data: true }
       },
       async status(input: Request) {
-        return { data: await client().session.active(options(input)) }
+        return { data: await (await client()).session.active(options(input)) }
       },
       async messages(input: Request) {
         const info = await session(input)
-        const page = await client().message.list(
+        const page = await (
+          await client()
+        ).message.list(
           {
             sessionID: info.id,
             order: "desc",
@@ -127,17 +162,17 @@ export function aeClient(ctx: Context, projection: ReturnType<typeof aeProjectio
       async message(input: Request) {
         const info = await session(input)
         const messageID = z.string().min(1).parse(input.path?.messageID)
-        const value = await client().session.message.get({ sessionID: info.id, messageID }, options(input))
+        const value = await (await client()).session.message.get({ sessionID: info.id, messageID }, options(input))
         return { data: legacyMessages([value], info.id)[0] }
       },
       async abort(input: Request) {
         const info = await session(input)
         // Interrupt stops the owner, then cancel admitted queued inputs so Stop cannot wake later work.
         await ctx.session.interrupt({ sessionID: info.id }, options(input))
-        const pending = await client().session.inbox.list({ sessionID: info.id }, options(input))
+        const pending = await (await client()).session.inbox.list({ sessionID: info.id }, options(input))
         await Promise.all(
           pending.map((item) =>
-            client().session.inbox.cancel({ sessionID: info.id, inboxID: item.id }, options(input)),
+            client().then((api) => api.session.inbox.cancel({ sessionID: info.id, inboxID: item.id }, options(input))),
           ),
         )
         return { data: true }

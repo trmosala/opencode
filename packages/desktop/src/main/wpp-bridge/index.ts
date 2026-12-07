@@ -9,7 +9,7 @@
 // The extension job queue (/bridge/jobs|results|...) is gone: jobs run in-process via the webview
 // worker pool. Only /bridge/health and /bridge/login remain, feeding the diagnostic status page.
 
-import { getStore } from "../store"
+import { getStore } from "../storage/store"
 import { startServer } from "./proxy/server.mjs"
 
 const DEFAULT_HOST = process.env.O1_CODE_PROXY_HOST || "127.0.0.1"

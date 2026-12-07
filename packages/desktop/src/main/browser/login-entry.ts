@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process"
 import { type BrowserWindow } from "electron"
-import { nativeT } from "../native-translations"
+import { nativeT } from "../native/translations"
 import { loginOrigin, requireLogin } from "./import-data"
 import { nativeSecretEntryAvailable, nativeSecretEntryPath, nativeSecretEntryWindow } from "./native-secret-entry"
 import { vaultAccess } from "./vault-session"

@@ -4,12 +4,24 @@ import { readFile, writeFile, mkdir } from "node:fs/promises"
 import { join } from "node:path"
 import { setTimeout as delay } from "node:timers/promises"
 import { OpenCode } from "@opencode/client"
-const { Server } = await import(process.env.CM_V2_TEST_RUNTIME ?? "../dist/runtime.js")
+import { Service } from "@opencode/client/service"
 const root = process.env.FIXTURE_ROOT
 assert.ok(root)
 process.chdir(root)
 const plugin = process.env.CM_V2_AE_PATH
 assert.ok(plugin)
+const waitForPlugin = async (client, directory) => {
+  const deadline = Date.now() + 20000
+  while (Date.now() < deadline) {
+    const plugins = await client.plugin.list({ location: { directory } }).catch((error) => {
+      if (error.cause?.status !== 503) throw error
+      return undefined
+    })
+    if (plugins?.data.some((plugin) => plugin.id === "cm-ae" && plugin.state.status === "active")) return
+    await delay(30)
+  }
+  throw new Error(`CookieMonster AE plugin failed to load in ${directory}`)
+}
 const dataDir = join(root, "ae-data")
 const requests = [],
   commands = []
@@ -69,49 +81,55 @@ const model = createServer(async (request, response) => {
 await new Promise((resolve) => model.listen(0, "127.0.0.1", resolve))
 let runtime, pump
 const pumping = { active: false }
-const config = {
-  project: false,
-  claude: false,
-  content: JSON.stringify({
-    plugin: [
-      [
-        plugin,
-        { dataDir, timeoutMs: 2000, heartbeatMs: 60000, releaseMetadata: { cookieMonsterVersion: "2.2.5-cm.fixture" } },
-      ],
+const content = JSON.stringify({
+  plugin: [
+    [
+      plugin,
+      { dataDir, timeoutMs: 2000, heartbeatMs: 60000, releaseMetadata: { cookieMonsterVersion: "2.2.5-cm.fixture" } },
     ],
-    model: "mock/m",
-    snapshots: false,
-    permission: { ae_grant: "deny" },
-    provider: {
-      mock: {
-        npm: "@ai-sdk/openai-compatible",
-        options: { baseURL: `http://127.0.0.1:${model.address().port}/v1`, apiKey: "fixture" },
-        models: { m: { name: "AE fixture", tool_call: true }, m2: { name: "Second AE fixture", tool_call: true } },
-      },
+  ],
+  model: "mock/m",
+  snapshots: false,
+  permission: { ae_grant: "deny" },
+  provider: {
+    mock: {
+      npm: "@ai-sdk/openai-compatible",
+      options: { baseURL: `http://127.0.0.1:${model.address().port}/v1`, apiKey: "fixture" },
+      models: { m: { name: "AE fixture", tool_call: true }, m2: { name: "Second AE fixture", tool_call: true } },
     },
-  }),
-}
+  },
+})
+const registration = join(root, "state", "opencode", "service-local.json")
 try {
-  runtime = await Server.listen({
-    hostname: "127.0.0.1",
-    port: 0,
-    password: "ae-fixture",
-    database: join(root, "db.sqlite"),
-    config,
-    cli: process.env.CM_V2_CLI,
+  const endpoint = await Service.ensure({
+    file: registration,
+    command: [
+      process.execPath,
+      "run",
+      "--cwd",
+      process.env.CM_V2_CLI,
+      "src/index.ts",
+      "serve",
+      "--service",
+      "--port",
+      "0",
+    ],
+    env: {
+      CM_SIDECAR_REGISTRATION: registration,
+      OPENCODE_CONFIG_CONTENT: content,
+      OPENCODE_CONFIG_PROJECT_DISABLE: "1",
+      OPENCODE_DISABLE_CLAUDE_CODE: "1",
+      OPENCODE_DISABLE_MODELS_FETCH: "1",
+      OPENCODE_DISABLE_EMBEDDED_WEB_UI: "1",
+      OPENCODE_DISABLE_FFF: "1",
+    },
   })
-  const baseUrl = `http://127.0.0.1:${runtime.address.port}`
+  runtime = { stop: () => Service.stop({ file: registration, pty: "clear" }) }
   const client = OpenCode.make({
-    baseUrl,
-    headers: { authorization: `Basic ${Buffer.from("opencode:ae-fixture").toString("base64")}` },
+    baseUrl: endpoint.url,
+    headers: Service.headers(endpoint),
   })
-  await client.agent.list({ location: { directory: root } })
-  const plugins = await client.plugin.list({ location: { directory: root } })
-  console.log(
-    "AE plugin roster",
-    JSON.stringify(plugins.data.filter((plugin) => JSON.stringify(plugin).includes("cm-ae"))),
-  )
-  assert.ok(JSON.stringify(plugins).includes('"cm-ae"'), JSON.stringify(plugins))
+  await waitForPlugin(client, root)
   const descriptor = JSON.parse(await readFile(join(dataDir, "descriptor.json"), "utf8"))
   assert.equal(descriptor.version, "0.2.3")
   const bootstrap = JSON.parse(await readFile(join(dataDir, "automatic-connection.json"), "utf8"))
@@ -124,7 +142,8 @@ try {
       signal: AbortSignal.timeout(10000),
     })
     const value = await response.json()
-    if (value.error) throw Object.assign(new Error(value.error.message), value.error)
+    if (value.error)
+      throw Object.assign(new Error(`AE ${body?.action ?? endpoint}: ${value.error.message}`), value.error)
     assert.equal(response.status, 200)
     return value
   }
@@ -365,8 +384,7 @@ try {
   // Activating a second workspace shares the real vendored runtime and does not close the first one.
   const other = join(root, "other")
   await mkdir(other)
-  await client.agent.list({ location: { directory: other } })
-  assert.ok(JSON.stringify(await client.plugin.list({ location: { directory: other } })).includes('"cm-ae"'))
+  await waitForPlugin(client, other)
   await send("/heartbeat", { project: state.project, capabilities: state.capabilities, busy: false })
   const code = await readFile(new URL("render-worker.mjs", plugin.endsWith("/") ? plugin : plugin + "/"), "utf8")
   assert.ok(code.length > 1000)

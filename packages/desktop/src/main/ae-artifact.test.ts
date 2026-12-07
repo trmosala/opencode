@@ -55,12 +55,17 @@ test("validated AE bundles compose with browser config in dev and packaged layou
 }, 30_000)
 
 test("packaging keeps the browser resource and requires all five AE files outside the app archive", async () => {
-  const { default: config } = await import("../../electron-builder.config")
+  const { getConfig } = await import("../../electron-builder.config")
+  const previous = process.env.CM_BRAND
+  process.env.CM_BRAND = "1"
+  const config = getConfig()
+  if (previous === undefined) delete process.env.CM_BRAND
+  else process.env.CM_BRAND = previous
   const resources = config.extraResources as { from: string; to: string; filter?: string[] }[]
   expect(resources).toContainEqual({
-    from: "../cm-browser",
+    from: "../cm-browser/dist",
     to: "cm-browser",
-    filter: ["package.json", "dist/plugin-v2.mjs"],
+    filter: ["package.json", "server.js"],
   })
   expect(resources).toContainEqual({ from: "resources/cm-ae", to: "cm-ae", filter: [...CM_AE_STAGE_FILES] })
   expect(config.files).toContain("!resources/cm-ae{,/**/*}")
