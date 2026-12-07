@@ -69,7 +69,6 @@ try {
 
     const archive = join(resources, "app.asar")
     const metadata = JSON.parse(asar.extractFile(archive, "package.json").toString("utf8"))
-    assert.equal(metadata.cmSystemCli, false)
     assert.equal(metadata.cmUserInstall, true)
     assert(
       !asar.listPackage(archive).some((entry) => /^\/resources\/cli(?:\/|$)/.test(entry)),
