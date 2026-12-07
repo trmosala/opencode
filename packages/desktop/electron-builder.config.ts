@@ -281,7 +281,10 @@ export function getConfig() {
       },
       dmg: {
         icon: "resources/icons/icon.icns",
-        ...(unsigned ? { sign: false } : {}),
+        // electron-builder leaves DMGs unsigned by default; the release workflow notarizes and verifies the DMG.
+        sign: !unsigned,
+        backgroundColor: "#ffffff",
+        window: { width: 540, height: 360 },
         contents: [
           { x: 160, y: 160, type: "file" },
           { x: 380, y: 160, type: "file", path: path.join(packageDir, "resources", "Install CookieMonster.txt") },
