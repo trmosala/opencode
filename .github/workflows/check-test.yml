@@ -121,6 +121,11 @@ jobs:
           git config --global user.email "bot@opencode.ai"
           git config --global user.name "opencode"
 
+      # Electron 44 has no install hook; cm-ae.test.ts syntax-checks the AE bundle with its embedded Node.
+      - name: Download Electron
+        working-directory: packages/desktop
+        run: bun run install-electron
+
       - name: Run unit tests
         timeout-minutes: 20
         run: |
