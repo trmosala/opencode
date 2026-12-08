@@ -51,8 +51,9 @@ test("reports a startup failure while a descendant keeps stderr open", async () 
     if (descendant) {
       try {
         process.kill(descendant, "SIGKILL")
-      } catch {
+      } catch (error) {
         // Already exited before cleanup.
+        if (!(error instanceof Error && "code" in error && error.code === "ESRCH")) throw error
       }
     }
   }
