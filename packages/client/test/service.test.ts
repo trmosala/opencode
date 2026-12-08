@@ -306,7 +306,8 @@ test("waits for a slow winner while bounding lock probes", async () => {
         version: "test",
         command: fixture.command("coordinated"),
       },
-      { spawnDelay: 50 },
+      // Slower hosts (GitHub-hosted Windows) need longer than 50ms for the winner to register before a third start.
+      { spawnDelay: 250 },
     ),
   )
   const info = await Bun.file(registration).json()

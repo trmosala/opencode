@@ -48,7 +48,14 @@ test("reports a startup failure while a descendant keeps stderr open", async () 
     expect(error?.message).toContain("Server process exited with code 17")
     expect(error?.message).toContain("storage initialization denied")
   } finally {
-    if (descendant) process.kill(descendant, "SIGKILL")
+    if (descendant) {
+      try {
+        process.kill(descendant, "SIGKILL")
+      } catch (error) {
+        // Already exited before cleanup.
+        if (!(error instanceof Error && "code" in error && error.code === "ESRCH")) throw error
+      }
+    }
   }
 })
 
