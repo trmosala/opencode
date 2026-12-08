@@ -4,7 +4,7 @@ import { isAllowedBrowserRequest, isAllowedHost, readJson } from "./server.mjs"
 
 describe("isAllowedHost", () => {
   test("allows localhost and IP literals, with or without a port", () => {
-    const hosts = ["127.0.0.1:8787", "127.0.0.1", "localhost:8787", "LOCALHOST", "[::1]:8787", "192.168.1.20:8787"]
+    const hosts = ["127.0.0.1:8787", "127.0.0.1", "localhost:8787", "LOCALHOST", "localhost.:8787", "[::1]:8787", "192.168.1.20:8787"]
     expect(hosts.filter((host) => !isAllowedHost(host, "127.0.0.1"))).toEqual([])
   })
 

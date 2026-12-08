@@ -186,6 +186,7 @@ export function isAllowedHost(host, bindHost = DEFAULT_HOST) {
     // URL parsing leaves an IPv4 literal in dotted-decimal form and an IPv6 literal in brackets.
     return (
       name === "localhost" ||
+      name === "localhost." ||
       name === bindHost.toLowerCase() ||
       name.startsWith("[") ||
       /^\d+\.\d+\.\d+\.\d+$/.test(name)
