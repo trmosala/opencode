@@ -2,7 +2,7 @@
 // Fails when a GUI package file this branch adds or edits has any oxlint problem, including warn-level rules (anti-slop):
 // a change that touches a file leaves the whole file clean. Untouched files and other packages are not checked.
 // Usage: bun script/lint-changed.ts [base-ref] [--committed]
-//   (default base: merge base with origin/dev, upstream/dev, or dev)
+//   (default base: merge base with the trmosala/opencode remote's dev, upstream/dev, origin/dev, or dev)
 // --committed (the pre-push hook): only files changed in commits since the base, so uncommitted or untracked work in
 // progress doesn't block a push it isn't part of, and a clone without a dev ref skips the check instead of failing.
 import { $ } from "bun"
@@ -69,14 +69,17 @@ process.exit(report.diagnostics.length > 0 ? 1 : 0)
 
 async function resolveBase(explicit: string | undefined) {
   if (explicit) return (await $`git rev-parse ${explicit}`.text()).trim()
-  // origin first: in the CookieMonster fork, upstream/dev is anomalyco's, and diffing against it lints the whole fork.
-  const refs = ["origin/dev", "upstream/dev", "dev"]
+  // CookieMonster's dev first, whatever its remote is called: its upstream/dev may be anomalyco's, and diffing
+  // against that lints the whole fork.
+  const remotes = (await $`git remote -v`.nothrow().quiet().text()).split("\n")
+  const cookieMonster = remotes.find((line) => /[/:]trmosala\/opencode(\.git)?\s/.test(line))?.split(/\s/)[0]
+  const refs = [...(cookieMonster ? [`${cookieMonster}/dev`] : []), "upstream/dev", "origin/dev", "dev"]
   const found = await Promise.all(
     refs.map(async (ref) => (await $`git rev-parse --verify --quiet ${ref}`.nothrow().quiet()).exitCode === 0),
   )
   const ref = refs.find((_, index) => found[index])
   if (!ref && committed) {
-    console.warn("lint:changed: no origin/dev, upstream/dev or dev ref found; skipping")
+    console.warn("lint:changed: no upstream/dev, origin/dev or dev ref found; skipping")
     process.exit(0)
   }
   if (!ref) throw new Error("lint:changed: no v2 ref found; pass a base ref")
