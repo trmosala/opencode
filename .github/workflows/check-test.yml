@@ -121,6 +121,16 @@ jobs:
           git config --global user.email "bot@opencode.ai"
           git config --global user.name "opencode"
 
+      # Core tests block network access and take rg from PATH. Blacksmith images ship rg; GitHub-hosted ones don't.
+      - name: Install pinned ripgrep
+        run: |
+          read -r version asset ext sha < <(bun -e 'import { VERSION, PLATFORM } from "./packages/core/src/ripgrep/release.ts"; const p = PLATFORM[`${process.arch}-${process.platform}`]; console.log(VERSION, `ripgrep-${VERSION}-${p.platform}`, p.extension, p.sha256)')
+          cd "$RUNNER_TEMP"
+          curl -fsSL -o "rg.$ext" "https://github.com/BurntSushi/ripgrep/releases/download/$version/$asset.$ext"
+          echo "$sha  rg.$ext" | sha256sum -c -
+          if [ "$ext" = zip ]; then unzip -q rg.zip; else tar -xzf rg.tar.gz; fi
+          echo "$RUNNER_TEMP/$asset" >> "$GITHUB_PATH"
+
       # Electron 44 has no install hook; cm-ae.test.ts syntax-checks the AE bundle with its embedded Node.
       - name: Download Electron
         working-directory: packages/desktop
