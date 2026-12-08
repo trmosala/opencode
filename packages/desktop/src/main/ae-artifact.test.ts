@@ -28,8 +28,8 @@ test("validated AE bundles compose with browser config in dev and packaged layou
     const baseline = JSON.parse(o1CodeConfigContent(browser))
     const config = JSON.parse(o1CodeConfigContent(browser, ae))
     expect(config.plugin).toEqual([browser, ae])
-    expect(config.permission).toEqual(baseline.permission)
-    expect(Object.keys(config.permission).some((name) => name.startsWith("ae_"))).toBe(false)
+    // AE defaults come from its own config hook, never this blob, which merges above user policy.
+    expect(config.permission).toBeUndefined()
     expect(config.provider).toEqual(baseline.provider)
     expect(config.mcp).toEqual(baseline.mcp)
     expect(JSON.parse(o1CodeConfigContent(undefined, ae)).plugin).toEqual([ae])
