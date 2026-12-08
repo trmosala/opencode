@@ -207,11 +207,11 @@ When syncing upstream OpenCode:
 
 ## Usage-field contract
 
-| Field               | Exact network usage                       | Confirmed WPP pill                                            | Heuristic fallback           |
-| ------------------- | ----------------------------------------- | ------------------------------------------------------------- | ---------------------------- |
-| `total_tokens`      | Network prompt + completion                | Current WPP context pill                                      | Estimated prompt + completion |
-| `completion_tokens` | Exact network value                        | Estimated from current output, capped at total                | Estimated                    |
-| `prompt_tokens`     | Exact network value                        | Derived as total minus estimated completion                   | Estimated                    |
+| Field               | Exact network usage         | Confirmed WPP pill                             | Heuristic fallback            |
+| ------------------- | --------------------------- | ---------------------------------------------- | ----------------------------- |
+| `total_tokens`      | Network prompt + completion | Current WPP context pill                       | Estimated prompt + completion |
+| `completion_tokens` | Exact network value         | Estimated from current output, capped at total | Estimated                     |
+| `prompt_tokens`     | Exact network value         | Derived as total minus estimated completion    | Estimated                     |
 
 For the current WPP response shape, only the DOM `total_tokens` is WPP-owned;
 the prompt/completion split remains estimated. If structured network usage is
@@ -263,12 +263,13 @@ threshold depends on the session path:
 
 `250K context - 32K output headroom = 218K usable`
 
-- **Session V2:** `packages/core/src/session/compaction.ts` subtracts the
-  request's generation maximum or, when absent, the routed model's output limit,
-  while also respecting its compaction buffer. With the advertised 128K output
-  limit and no narrower request value, that is:
+- **Session V2:** `packages/core/src/session/compaction.ts` reserves
+  `max(buffer, min(output || buffer, 32_000))` for headroom, matching legacy
+  OpenCode's `OUTPUT_TOKEN_MAX` so a large advertised output limit does not
+  shrink most of the window. With the advertised 128K output limit, the default
+  20K buffer, and no narrower request `maxTokens`, that is:
 
-`250K context - 128K output headroom = 122K usable`
+`250K context - 32K output headroom = 218K usable`
 
 `OPENCODE_EXPERIMENTAL_OUTPUT_TOKEN_MAX`, request generation settings, and
 compaction configuration can move these thresholds. Neither local threshold

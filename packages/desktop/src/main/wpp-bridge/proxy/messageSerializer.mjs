@@ -53,19 +53,17 @@ export function serializeChatCompletionRequest(body, { sinceIndex = 0, purpose =
   const state = { imageIndex: 0 }
   const delta = sinceIndex > 0
   const turnMessages = delta ? nonSystemMessages.slice(sinceIndex) : nonSystemMessages
-  const tools = serializeTools(body.tools)
-  const toolInstructions = purpose === "chat" && tools.length > 0
-    ? toolCallInstructions(toolFormat, profile)
-    : undefined
+  // Compaction, title, and summary turns must never advertise tools or completion markers even when
+  // OpenCode 2.2.5 forwards tool schemas for upstream prompt-cache reuse.
+  const tools = purpose === "chat" ? serializeTools(body.tools) : []
+  const toolInstructions =
+    purpose === "chat" && tools.length > 0 ? toolCallInstructions(toolFormat, profile) : undefined
   const delegatedInstructions = systemMessages
     .map((message) => stringifyContent(message.content, state))
     .filter((content) => content.trim())
   const freshInstructions = toolInstructions
     ? delegatedInstructions.length > 0
-      ? [
-          ...delegatedInstructions.slice(0, -1),
-          `${delegatedInstructions.at(-1)}\n\n${toolInstructions}`,
-        ]
+      ? [...delegatedInstructions.slice(0, -1), `${delegatedInstructions.at(-1)}\n\n${toolInstructions}`]
       : [toolInstructions]
     : delegatedInstructions
   const envelope = {
@@ -93,7 +91,7 @@ export function serializeChatCompletionRequest(body, { sinceIndex = 0, purpose =
     ),
   }
 
-  return JSON.stringify(envelope, null, 2)
+  return JSON.stringify(envelope)
 }
 
 export function serializeIncompleteTaskContinuationRequest(body, { purpose = "chat" } = {}) {
@@ -111,7 +109,7 @@ export function serializeIncompleteTaskContinuationRequest(body, { purpose = "ch
     tools,
     resumeIncomplete: true,
     messages: [],
-  }, null, 2)
+  })
 }
 
 // A terminal answer that violates an explicit first-tool requirement is recovered through a
@@ -127,10 +125,7 @@ export function serializeToolRecoveryRequest(body, { purpose = "chat" } = {}) {
   return serializeChatCompletionRequest(
     {
       ...body,
-      messages: [
-        { role: "system", content: router },
-        ...toolRecoveryMessages(messages),
-      ],
+      messages: [{ role: "system", content: router }, ...toolRecoveryMessages(messages)],
     },
     { purpose },
   )

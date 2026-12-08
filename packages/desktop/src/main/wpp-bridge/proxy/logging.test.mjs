@@ -62,6 +62,19 @@ describe("runLogRecord", () => {
     expect(JSON.stringify(out)).not.toContain("private DOM response")
   })
 
+  test("omits model reasoning by default", () => {
+    const out = runLogRecord(
+      {
+        ...record,
+        o1Code: { ...record.o1Code, response: { ...record.o1Code.response, finalThinking: "private model reasoning" } },
+        response: { ...record.response, reasoning_content: "private normalized reasoning" },
+      },
+      false,
+    )
+    expect(JSON.stringify(out)).not.toContain("private model reasoning")
+    expect(JSON.stringify(out)).not.toContain("private normalized reasoning")
+  })
+
   test("retains payloads only when explicitly enabled", () => {
     expect(runLogRecord(record, true)).toBe(record)
   })

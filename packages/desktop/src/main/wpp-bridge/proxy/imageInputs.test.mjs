@@ -1,6 +1,10 @@
 import { describe, expect, test } from "bun:test"
+import { mkdtemp, rm } from "node:fs/promises"
+import { tmpdir } from "node:os"
+import { dirname, join } from "node:path"
 import {
   collectImageInputs,
+  imagePlaceholderText,
   MAX_IMAGE_HEIGHT,
   MAX_IMAGE_INPUT_BYTES,
   MAX_IMAGE_INPUTS,
@@ -43,7 +47,9 @@ describe("collectImageInputs", () => {
     PNG_1X1.copy(large)
 
     expect(() =>
-      collectImageInputs([{ role: "user", content: [image(large), image(large), image(large), image(large), image(large)] }]),
+      collectImageInputs([
+        { role: "user", content: [image(large), image(large), image(large), image(large), image(large)] },
+      ]),
     ).toThrow("decoded bytes per request")
   })
 
@@ -54,9 +60,9 @@ describe("collectImageInputs", () => {
   })
 
   test("rejects data whose declared MIME type disagrees with its signature", () => {
-    expect(() =>
-      collectImageInputs([{ role: "user", content: [image(PNG_1X1, "image/jpeg")] }]),
-    ).toThrow("content is image/png")
+    expect(() => collectImageInputs([{ role: "user", content: [image(PNG_1X1, "image/jpeg")] }])).toThrow(
+      "content is image/png",
+    )
   })
 
   test("rejects non-canonical base64", () => {
@@ -66,15 +72,39 @@ describe("collectImageInputs", () => {
   })
 
   test("rejects excessive width, height, and total pixels", () => {
+    expect(() => collectImageInputs([{ role: "user", content: [image(pngHeader(MAX_IMAGE_WIDTH + 1, 1))] }])).toThrow(
+      "resolution is too large",
+    )
+    expect(() => collectImageInputs([{ role: "user", content: [image(pngHeader(1, MAX_IMAGE_HEIGHT + 1))] }])).toThrow(
+      "resolution is too large",
+    )
     expect(() =>
-      collectImageInputs([{ role: "user", content: [image(pngHeader(MAX_IMAGE_WIDTH + 1, 1))] }]),
+      collectImageInputs([
+        { role: "user", content: [image(pngHeader(8000, Math.floor(MAX_IMAGE_PIXELS / 8000) + 1))] },
+      ]),
     ).toThrow("resolution is too large")
-    expect(() =>
-      collectImageInputs([{ role: "user", content: [image(pngHeader(1, MAX_IMAGE_HEIGHT + 1))] }]),
-    ).toThrow("resolution is too large")
-    expect(() =>
-      collectImageInputs([{ role: "user", content: [image(pngHeader(8000, Math.floor(MAX_IMAGE_PIXELS / 8000) + 1))] }]),
-    ).toThrow("resolution is too large")
+  })
+})
+
+describe("imagePlaceholderText", () => {
+  test("saves the image to the stash directory and references its path", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "cm-attach-"))
+    const previous = process.env.O1_CODE_ATTACHMENT_DIR
+    process.env.O1_CODE_ATTACHMENT_DIR = dir
+    try {
+      const text = imagePlaceholderText(image(), 1)
+      const file = text.match(/saved at (.+)\]$/)?.[1]
+
+      expect(text).toStartWith(`[attached image 1: image/png, ${PNG_1X1.length} bytes, saved at `)
+      expect(file && dirname(file)).toBe(dir)
+      expect(await Bun.file(file).bytes()).toEqual(new Uint8Array(PNG_1X1))
+      // Content-addressed: the same bytes always map to the same file.
+      expect(imagePlaceholderText(image(), 2)).toBe(text.replace("image 1", "image 2"))
+    } finally {
+      if (previous === undefined) delete process.env.O1_CODE_ATTACHMENT_DIR
+      if (previous !== undefined) process.env.O1_CODE_ATTACHMENT_DIR = previous
+      await rm(dir, { recursive: true, force: true })
+    }
   })
 })
 

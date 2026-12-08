@@ -1,13 +1,14 @@
 import { createCipheriv, createDecipheriv, createHash, randomBytes } from "node:crypto"
-import { safeStorage } from "electron"
-import { getStore } from "../store"
+import { app, safeStorage } from "electron"
+import { join } from "node:path"
+import { BrowserStore } from "./store"
 import { requireLogin, type BrowserLogin } from "./import-data"
 import { vaultAccess, vaultAvailable } from "./vault-session"
 
 export { vaultAvailable } from "./vault-session"
 
 type Login = BrowserLogin & { id: string }
-const store = () => getStore("cm-browser")
+const store = () => new BrowserStore(join(app.getPath("userData"), "cm-browser"))
 const context = Buffer.from("CookieMonster browser vault v1")
 
 // Presence only. Passwords and account metadata stay encrypted until OS authentication.

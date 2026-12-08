@@ -3,7 +3,7 @@ import { existsSync } from "node:fs"
 import { join } from "node:path"
 import { randomUUID } from "node:crypto"
 import { app, safeStorage, type BrowserWindow } from "electron"
-import { nativeT } from "../native-translations"
+import { nativeT } from "../native/translations"
 
 export const vaultAuthentication = {
   async verify(win: BrowserWindow) {

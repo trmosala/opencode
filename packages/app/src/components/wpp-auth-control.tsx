@@ -1,16 +1,20 @@
-import { Show } from "solid-js"
+import { createResource, Show } from "solid-js"
 import { createStore } from "solid-js/store"
-import { Button } from "@opencode-ai/ui/button"
-import { Popover } from "@opencode-ai/ui/popover"
-import { usePlatform } from "@/context/platform"
-import { useLanguage } from "@/context/language"
-import { showToast } from "@/utils/toast"
+import { Button } from "@opencode/ui/button"
+import { Popover } from "@opencode/ui/popover"
+import { usePlatform } from "@/runtime/platform/platform"
+import { useLanguage } from "@/runtime/i18n/language"
+import { showToast } from "@opencode/ui/toast"
 
 export function WppAuthControl(props: { compact?: boolean }) {
   const platform = usePlatform()
   const language = useLanguage()
   const [state, setState] = createStore({ open: false })
   const auth = () => platform.wppAuth
+  const [mode, modeActions] = createResource(
+    () => state.open && auth(),
+    (bridge) => bridge.chatMode(),
+  )
   const status = () => auth()?.state().status ?? "unknown"
   const label = () => language.t(`wpp.auth.${status()}`)
   const failed = () => showToast({ title: language.t("common.requestFailed") })
@@ -48,7 +52,13 @@ export function WppAuthControl(props: { compact?: boolean }) {
           <p role="status">{language.t("wpp.auth.label", { status: label() })}</p>
           <p class="text-xs text-text-weak">
             <Show keyed when={auth()?.state().checkedAt} fallback={language.t("wpp.auth.notChecked")}>
-              {(time) => language.t("wpp.auth.lastChecked", { time: language.formatDate(time) })}
+              {(time) =>
+                language.t("wpp.auth.lastChecked", {
+                  time: new Intl.DateTimeFormat(language.locale(), { dateStyle: "short", timeStyle: "short" }).format(
+                    time,
+                  ),
+                })
+              }
             </Show>
           </p>
           <Button
@@ -58,6 +68,25 @@ export function WppAuthControl(props: { compact?: boolean }) {
           >
             {language.t(auth()?.state().loginVisible ? "wpp.auth.hideLogin" : "wpp.auth.showLogin")}
           </Button>
+          <label class="flex gap-2 items-center">
+            {language.t("wpp.auth.mode")}
+            <select
+              value={mode() ?? "assistant"}
+              onChange={(event) => {
+                const next = event.currentTarget.value === "agent" ? "agent" : "assistant"
+                void auth()
+                  ?.setChatMode(next)
+                  .then((result) => {
+                    modeActions.mutate(result.mode)
+                    if (result.busy) showToast({ title: language.t("wpp.auth.modeBusy") })
+                  })
+                  .catch(failed)
+              }}
+            >
+              <option value="assistant">{language.t("wpp.auth.assistant")}</option>
+              <option value="agent">{language.t("wpp.auth.agent")}</option>
+            </select>
+          </label>
           <Button
             disabled={status() === "checking"}
             onClick={() => {

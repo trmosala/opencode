@@ -11,27 +11,77 @@ bun dev
 
 ## Build
 
-Run the `build` script to build the app's JS assets, then `package` to
-bundle the assets as an application. The resulting app will be in `dist/`.
+`bun run build` prepares `resources/` (icons, metainfo and the bundled CLI) and builds the app into `out/`.
+`bun run pack` then packages it, unsigned, into `dist/desktop/` at the repository root: a `.app` tarball on macOS,
+the unpacked app on Windows, and AppImage/deb/rpm on Linux. The release workflow signs and notarizes afterwards.
 
 ```bash
-bun run build && bun run package
+bun run build && bun run pack
 ```
 
-## Saved WPP logins
+Both read the same environment as every other release package:
 
-In CookieMonster's visible WPP Okta sign-in window, use the **WPP login** menu on macOS or right-click the page:
+| Variable           | Meaning                                                                                                         |
+| ------------------ | --------------------------------------------------------------------------------------------------------------- |
+| `OPENCODE_CHANNEL` | `dev` (default), `beta`, or `latest`/`prod`. Picks the app identity, icons and bundled CLI.                     |
+| `OPENCODE_VERSION` | Version stamped into the app and its packages.                                                                  |
+| `OPENCODE_TARGET`  | `darwin-arm64`, `darwin-x64`, `windows-arm64`, `windows-x64`, `linux-x64`, `linux-arm64`. Defaults to the host. |
 
-- **Save WPP account...** opens native account entry. Enter your work email and Okta password, then confirm saving once.
-- When Okta shows **Verify with your password**, CookieMonster automatically fills the empty password field for the matching saved work email. There is no account picker or fill-confirmation dialog. A locked vault uses OS authentication first. CookieMonster leaves an entered password alone and never clicks Verify or completes MFA.
-- **Use saved login...** remains available for manually filling the username screen or retrying recall after cancellation.
-- **Manage saved WPP accounts...** updates or forgets an account. These actions change the shared CookieMonster password vault, not your password or SSO session on WPP.
-- **Lock saved passwords** immediately locks the vault. It also locks after five minutes, screen lock, suspend, or app shutdown.
+The CLI is placed outside `app.asar` in the application's resources directory, and packaging fails if it is missing.
+`bun run build` uses `packages/cli/dist` when that holds the target's CLI. Otherwise `dev` (and `local`, unset or unrecognized)
+downloads the published dev CLI, `beta` downloads the beta CLI, and `prod`/`latest` fail.
 
-Filling is limited to the verified widget at `https://wpp.okta.com` in an interactive login window. Worker windows have no saved-login controls. A password fill must match exactly one saved account for the email already selected in Okta. Navigating, hiding or minimizing the window, replacing fields or changing the saved account, or locking the vault cancels pending delivery. Cancelling automatic unlock does not repeatedly prompt on the same password screen. Automatic password capture and save prompts remain separate and are not enabled for this window.
+`bun dev` is separate from packaging: it uses local renderer/server mode, the dev app identity, and the CLI source by
+default. `bun dev --download-server <version>` instead downloads that CLI version for local development.
 
-macOS unlock uses system device-owner authentication, including Touch ID or the Mac login password. CookieMonster does not receive the Mac password. The authentication and account-entry helpers build during `predev` and `prebuild`; packaged builds include them. For CookieMonster builds, always set `CM_BRAND=1`.
+## Beta channel
 
-Linux development uses Electron's secure desktop keyring instead of a fresh device-password challenge. If that keyring is already unlocked, recall requires no extra unlock dialog. Plaintext `basic_text` and unavailable keyring backends are rejected. Saving an account uses `/usr/bin/zenity` with a masked password field; install Zenity if it is missing. macOS remains the CookieMonster release target.
+Every push to the `beta` branch publishes OpenCode Beta (`ai.opencode.desktop.beta`) as version `0.0.0-beta-<run>` to
+the `beta` update channel. Beta publishes only the desktop app; the CLI and SDK packages ship
+from `dev`. Install it from `https://opencode.ai/update/api/beta/desktop/opencode/<asset>`, for example
+`opencode-desktop-mac-arm64.dmg` or `opencode-desktop-win-x64.exe`. Installed builds update in place on every platform.
 
-From `packages/desktop`, verify the isolated Okta form fixture with `bun scripts/wpp-login-smoke.ts`. It uses synthetic fields and credentials and intercepts HTTPS in a disposable Electron partition, without contacting WPP. On a Mac, run `bun scripts/build-vault-auth.ts`, then `bun scripts/vault-auth-smoke.ts` to check the real device-authentication prompt. Test both successful authentication with the Mac login password and cancellation, using `CM_VAULT_AUTH_EXPECT=cancelled` for the latter.
+## Startup benchmark
+
+`perf/startup.bench.ts` times a launch with [strobe](https://github.com/anomalyco/strobe), from process spawn to what a
+person waits for, in pairs of launches of two builds with an interval per case. Every launch runs in a private home
+(its own `%APPDATA%`, XDG folders, database, config and service registration, the developer's `OPENCODE_*`, `OTEL_*`
+and `SENTRY_*` environment removed), so it never touches the developer's app, profile or live service.
+
+| Case                            | Launch                                                                              | Ends on      |
+| ------------------------------- | ----------------------------------------------------------------------------------- | ------------ |
+| launch to Home                  | Profile kept from earlier launches; the service already runs, from the bundled CLI. | Home         |
+| launch to a restored tab        | Profile kept; the first launch's onboarding draft is restored.                      | The composer |
+| launch to Home, service stopped | Profile kept; the desktop spawns its service.                                       | Home         |
+| first launch                    | No profile or GPU shader caches: right after an install, onboarding opens a draft.  | The composer |
+| dev start to Home               | `bun dev:desktop` with Vite's caches and `out` deleted.                             | Home         |
+
+```bash
+# A returning user's launches of two packaged builds (pack each with OPENCODE_CHANNEL=beta or prod), or two installed
+# channels.
+strobe bench perf/startup.bench.ts --target desktop --base exe:<old>/OpenCode.exe --head exe:<new>/OpenCode.exe
+strobe bench perf/startup.bench.ts --target desktop --base app:opencode --head app:opencode-beta
+
+# The first launch after an install.
+strobe bench perf/startup.bench.ts --target install --base app:opencode --head app:opencode-beta
+
+# The dev loop's cold start, dev against this checkout.
+strobe bench perf/startup.bench.ts --target dev --base origin/dev --head .
+```
+
+strobe runs on Windows, macOS and Linux. Windows measures the most; on macOS a packaged launch needs a build whose bundle
+id this account has never run (`packages/app/perf/README.md` lists what each OS gives).
+
+Besides `launch.ready`, each launch reports its milestones as `launch.<name>` in ms since spawn: the main process's own
+marks from its log (`entry`, `electron`, `window`, `served`, `bundle`, `logging`, `storage`, `init`, `layers`,
+`visible`, `service.starting`, `service.ready`; `src/main/lifecycle/marks.ts`), or each step of the dev command's
+output. `launch.painted` and `launch.settled` are when the window's pixels first and last changed, `cpu.work` is the CPU
+every process used until ready, and `launch.node.*` is Node's bootstrap timing in builds that accept `--inspect`. The
+first launch of each build is discarded, because a new binary pays the antivirus scan. The packaged
+returning-user cases keep the GPU shader caches their build compiled in earlier launches, as a person's machine has
+them; `first launch` starts each launch without them. `--why always` adds a profiled
+launch per build: the main process and the renderer, both from their first statement.
+
+A packaged beta or prod build registers itself as the `opencode://` handler when it starts, even from the bench; the
+installed app takes the registration back on its next launch. Those channels run with `HTTPS_PROXY` pointed at a
+closed port (`--offline` forces it for dev) so the updater's first check fails fast instead of reaching GitHub.

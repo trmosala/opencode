@@ -6,8 +6,13 @@ import { MODEL_IDS, MODEL_PROFILES, RENAMED_MODEL_IDS, resolveRequestModelProfil
 import {
   COOKIE_MONSTER_PROVIDER,
   ensureO1CodeProvider,
+  mergeSeedTaskAgents,
   O1_CODE_MCP,
   o1CodeConfigContent,
+  SEED_AGENTS,
+  SEED_SMALL_MODEL,
+  SEED_TASK_AGENTS,
+  SEED_UTILITY_AGENTS,
   WPP_PROVIDER,
 } from "./providerConfig.mjs"
 
@@ -47,7 +52,55 @@ test("creates opencode.json with the exact CookieMonster project roster", async 
   expect(config.provider.wpp).toBeUndefined()
   expect(config.mcp).toEqual(O1_CODE_MCP)
   expect(config.lsp).toBe(true)
+  expect(config.small_model).toBe(SEED_SMALL_MODEL)
+  expect(config.agent).toEqual(SEED_AGENTS)
+  expect(config.compaction).toBeUndefined()
   await rm(dir, { recursive: true, force: true })
+})
+
+test("injected config content leaves small_model and agents to the user-editable disk seed", () => {
+  const config = JSON.parse(o1CodeConfigContent())
+  expect(config.small_model).toBeUndefined()
+  expect(config.agent).toBeUndefined()
+  expect(config.compaction).toBeUndefined()
+})
+
+test("advertised context leaves room for serialized tool and instruction overhead", () => {
+  // Both compaction paths reserve 32k of headroom; V2 estimates 4 chars/token, the proxy cap is 850k chars.
+  const usable = COOKIE_MONSTER_PROVIDER.models[MODEL_IDS[0]].limit.context - 32_000
+  expect(850_000 - usable * 4).toBeGreaterThanOrEqual(160_000)
+})
+
+test("mergeSeedTaskAgents fills missing model/description without clobbering user values", () => {
+  const empty = mergeSeedTaskAgents({})
+  expect(empty.changed).toBe(true)
+  expect(empty.agent).toEqual(SEED_AGENTS)
+
+  const custom = mergeSeedTaskAgents({
+    explore: { model: "cookiemonster/CM_GPT-5.6-Sol_High", description: "mine" },
+    review: { permission: { ae_execute: "deny" } },
+  })
+  expect(custom.changed).toBe(true)
+  expect(custom.agent.explore).toEqual({
+    model: "cookiemonster/CM_GPT-5.6-Sol_High",
+    description: "mine",
+    mode: "subagent",
+  })
+  expect(custom.agent.general).toEqual(SEED_TASK_AGENTS.general)
+  expect(custom.agent.title).toEqual(SEED_UTILITY_AGENTS.title)
+  expect(custom.agent.review).toEqual({ permission: { ae_execute: "deny" } })
+
+  const already = mergeSeedTaskAgents({ ...SEED_AGENTS })
+  expect(already.changed).toBe(false)
+
+  const keepUtility = mergeSeedTaskAgents({
+    ...SEED_TASK_AGENTS,
+    title: { model: "cookiemonster/CM_GPT-5.6-Sol_High" },
+  })
+  expect(keepUtility.changed).toBe(true)
+  expect(keepUtility.agent.title).toEqual({ model: "cookiemonster/CM_GPT-5.6-Sol_High" })
+  expect(keepUtility.agent.summary).toEqual(SEED_UTILITY_AGENTS.summary)
+  expect(keepUtility.agent.compaction).toEqual(SEED_UTILITY_AGENTS.compaction)
 })
 
 test("advertises only the Sol 6.1 family with explicit native variants and a medium default", () => {
@@ -226,26 +279,23 @@ test("preserves customized providers that reuse legacy keys", async () => {
   await rm(dir, { recursive: true, force: true })
 })
 
-test("disables only Zen and Go in injected and fresh configs", async () => {
-  expect(JSON.parse(o1CodeConfigContent()).disabled_providers).toEqual(["opencode", "opencode-go"])
+test("leaves Zen, Go and other providers selectable in injected and fresh configs", async () => {
+  expect(JSON.parse(o1CodeConfigContent()).disabled_providers).toBeUndefined()
   const { dir, file } = await tmpFile()
   try {
     await ensureO1CodeProvider(file)
-    expect(JSON.parse(await readFile(file, "utf8")).disabled_providers).toEqual(["opencode", "opencode-go"])
+    expect(JSON.parse(await readFile(file, "utf8")).disabled_providers).toBeUndefined()
   } finally {
     await rm(dir, { recursive: true, force: true })
   }
 })
 
-test("preserves existing disabled providers without duplicating Zen or Go", async () => {
+test("preserves the user's disabled providers without adding Zen or Go", async () => {
   const { dir, file } = await tmpFile()
   try {
-    await writeFile(file, JSON.stringify({ disabled_providers: ["openai", "opencode"] }))
+    await writeFile(file, JSON.stringify({ disabled_providers: ["openai"] }))
     await ensureO1CodeProvider(file)
-    const first = await readFile(file, "utf8")
-    expect(JSON.parse(first).disabled_providers).toEqual(["openai", "opencode", "opencode-go"])
-    await ensureO1CodeProvider(file)
-    expect(await readFile(file, "utf8")).toBe(first)
+    expect(JSON.parse(await readFile(file, "utf8")).disabled_providers).toEqual(["openai"])
   } finally {
     await rm(dir, { recursive: true, force: true })
   }
@@ -285,6 +335,37 @@ test("fills missing project models and cost keys without overriding custom value
   expect(models[firstAgent].cost).toEqual({ input: 9, output: 30, cache_read: 0.5, cache_write: 0 })
   expect(models[firstAgent].family).toBe("gpt-5")
   await rm(dir, { recursive: true, force: true })
+})
+
+test("refreshes stale seeded context limits but keeps custom limits", async () => {
+  const { dir, file } = await tmpFile()
+  try {
+    const [stale, custom] = MODEL_IDS
+    await writeFile(
+      file,
+      JSON.stringify({
+        provider: {
+          cookiemonster: {
+            ...COOKIE_MONSTER_PROVIDER,
+            models: {
+              ...COOKIE_MONSTER_PROVIDER.models,
+              [stale]: { ...COOKIE_MONSTER_PROVIDER.models[stale], limit: { context: 250000, output: 128000 } },
+              [custom]: { ...COOKIE_MONSTER_PROVIDER.models[custom], limit: { context: 100000, output: 16000 } },
+            },
+          },
+        },
+      }),
+    )
+    await ensureO1CodeProvider(file)
+    const first = await readFile(file, "utf8")
+    const models = JSON.parse(first).provider.cookiemonster.models
+    expect(models[stale].limit).toEqual({ context: 200000, output: 128000 })
+    expect(models[custom].limit).toEqual({ context: 100000, output: 16000 })
+    await ensureO1CodeProvider(file)
+    expect(await readFile(file, "utf8")).toBe(first)
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
 })
 
 test("removes retired project models from the seeded CookieMonster provider", async () => {
@@ -512,8 +593,7 @@ for (const browser of [false, true]) {
       const config = JSON.parse(o1CodeConfigContent(browser ? browserPlugin : undefined, ae ? aePlugin : undefined))
       const plugins = [...(browser ? [browserPlugin] : []), ...(ae ? [aePlugin] : [])]
       expect(config.plugin).toEqual(plugins.length ? plugins : undefined)
-      // The blob merges after the user's global config, so a permission here would replace their
-      // rules. Browser and AE defaults come from their plugins' config hooks, beneath user policy.
+      // The blob merges after the user's global config, so a permission here would replace their rules.
       expect(config.permission).toBeUndefined()
       // High-precedence injection cannot replace AE denies, wildcards or agent/mode policies.
       const policy = {
@@ -540,7 +620,12 @@ test("global seed preserves user plugins and all permission settings, and never 
     }
     await writeFile(file, JSON.stringify(user))
     await ensureO1CodeProvider(file)
-    expect(JSON.parse(await readFile(file, "utf8"))).toMatchObject(user)
+    const merged = JSON.parse(await readFile(file, "utf8"))
+    expect(merged).toMatchObject(user)
+    expect(merged.small_model).toBe(SEED_SMALL_MODEL)
+    expect(merged.agent.explore).toEqual(SEED_TASK_AGENTS.explore)
+    expect(merged.agent.general).toEqual(SEED_TASK_AGENTS.general)
+    expect(merged.agent.title).toEqual(SEED_UTILITY_AGENTS.title)
     await rm(file)
     await ensureO1CodeProvider(file)
     const fresh = JSON.parse(await readFile(file, "utf8"))
@@ -565,7 +650,6 @@ test("injected config is self-contained for a clean bundled OpenCode install", (
   })
   expect(config.lsp).toBe(true)
   expect(config.plugin).toEqual([plugin])
-  // Browser defaults come from the cm-browser config hook, beneath user policy.
   expect(config.permission).toBeUndefined()
   expect(Object.keys(models)).toEqual(MODEL_IDS)
   expect(models["CM_Opus5.5-High"]).toMatchObject({

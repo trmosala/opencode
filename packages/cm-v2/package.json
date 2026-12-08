@@ -1,0 +1,29 @@
+{
+  "name": "@cookiemonster/cm-v2",
+  "version": "2.4.5",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "bun script/build.ts",
+    "typecheck": "bun check --no-script",
+    "test": "bun run build && bun test"
+  },
+  "dependencies": {
+    "@opencode/client": "workspace:*",
+    "@opencode/core": "workspace:*",
+    "@opencode/plugin": "workspace:*",
+    "zod": "catalog:",
+    "@opencode/util": "workspace:*",
+    "effect": "catalog:"
+  },
+  "devDependencies": {
+    "@types/bun": "catalog:",
+    "@types/node": "catalog:",
+    "@typescript/native": "catalog:",
+    "@tsconfig/bun": "catalog:"
+  },
+  "exports": {
+    "./wpp-plugin": "./dist/wpp-plugin/server.js",
+    "./ae-plugin": "./dist/ae-plugin/server.js"
+  }
+}

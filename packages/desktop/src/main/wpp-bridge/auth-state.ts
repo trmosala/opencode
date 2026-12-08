@@ -1,4 +1,4 @@
-import type { WppAuthState, WppAuthStatus } from "@opencode-ai/app/wpp-auth"
+import type { WppAuthState, WppAuthStatus } from "@opencode/app/wpp-auth"
 
 export function createWppAuthState(probe: () => Promise<WppAuthStatus>) {
   let state: WppAuthState = { status: "unknown", checkedAt: null, loginVisible: false }

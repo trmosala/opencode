@@ -1,62 +1,114 @@
 <p align="center">
-  <img src="packages/desktop/icons/prod/cm-logos/CookieMonster-01.svg" width="112" alt="CookieMonster cookie logo" />
+  <a href="https://opencode.ai">
+    <picture>
+      <source srcset=".github/assets/logo-ornate-dark.svg" media="(prefers-color-scheme: dark)">
+      <source srcset=".github/assets/logo-ornate-light.svg" media="(prefers-color-scheme: light)">
+      <img src=".github/assets/logo-ornate-light.svg" alt="OpenCode logo">
+    </picture>
+  </a>
+</p>
+<p align="center">The open source AI coding agent.</p>
+<p align="center">
+  <a href="https://opencode.ai/discord"><img alt="Discord" src="https://img.shields.io/discord/1391832426048651334?style=flat-square&label=discord" /></a>
+  <a href="https://www.npmjs.com/package/@opencode/cli"><img alt="npm" src="https://img.shields.io/npm/v/@opencode/cli?style=flat-square" /></a>
+  <a href="https://github.com/anomalyco/opencode/actions/workflows/release.yml"><img alt="Build status" src="https://img.shields.io/github/actions/workflow/status/anomalyco/opencode/release.yml?style=flat-square&branch=dev" /></a>
 </p>
 
 <p align="center">
-  <img src="packages/desktop/icons/prod/cm-logos/CookieMonster-wordmark-red.svg" width="354" alt="CookieMonster" />
+  <a href="README.md">English</a> |
+  <a href="README.zh.md">简体中文</a> |
+  <a href="README.zht.md">繁體中文</a> |
+  <a href="README.ko.md">한국어</a> |
+  <a href="README.de.md">Deutsch</a> |
+  <a href="README.es.md">Español</a> |
+  <a href="README.fr.md">Français</a> |
+  <a href="README.it.md">Italiano</a> |
+  <a href="README.da.md">Dansk</a> |
+  <a href="README.ja.md">日本語</a> |
+  <a href="README.pl.md">Polski</a> |
+  <a href="README.ru.md">Русский</a> |
+  <a href="README.bs.md">Bosanski</a> |
+  <a href="README.ar.md">العربية</a> |
+  <a href="README.no.md">Norsk</a> |
+  <a href="README.br.md">Português (Brasil)</a> |
+  <a href="README.th.md">ไทย</a> |
+  <a href="README.tr.md">Türkçe</a> |
+  <a href="README.uk.md">Українська</a> |
+  <a href="README.bn.md">বাংলা</a> |
+  <a href="README.gr.md">Ελληνικά</a> |
+  <a href="README.vi.md">Tiếng Việt</a>
 </p>
-<p align="center">A desktop AI agent for creative production and development at Ogilvy One.</p>
-<p align="center">
-  <a href="https://github.com/trmosala/opencode/releases/latest">Download for macOS</a> ·
-  <a href="docs/training/cookiemonster/README.md">Training</a> ·
-  <a href="packages/desktop/SYSTEM_CLI.md">Installation guide</a>
-</p>
+
+[![OpenCode Terminal UI](services/site/public/v1/docs/assets/lander/screenshot.png)](https://opencode.ai)
 
 ---
 
-CookieMonster brings OpenCode's agent tools into an Electron desktop app connected to **WPP Open** through your employee SSO. Work in local projects, turn briefs into files and code, and review what the agent changes.
-
-## What you can do
-
-- Plan work, edit files, run commands, and review changes in your project.
-- Use WPP-hosted AI models with your existing WPP sign-in.
-- Browse alongside your work and give the agent access to selected browser tabs.
-- Save images and videos generated through WPP into your project.
-
-## Get started
-
-1. Download the macOS DMG from the [releases page](https://github.com/trmosala/opencode/releases/latest).
-2. Open CookieMonster in the DMG and choose **Install for My User**.
-3. Open the installed app, sign in to WPP Open, and select a project folder.
-
-The app installs to `~/Applications/CookieMonster.app`. Your WPP sign-in persists across restarts. See the [installation guide](packages/desktop/SYSTEM_CLI.md) for manual installation and troubleshooting.
-
-> [!NOTE]
-> CookieMonster is internal Ogilvy One tooling. WPP-backed models require employee SSO. External distribution requires written approval from the WPP Open platform owner.
-
-## Develop locally
-
-Use Bun **1.3.14**. The default branch is `dev`.
+### Installation
 
 ```bash
-bun install
-bun run dev:desktop
+# YOLO
+curl -fsSL https://opencode.ai/v2/install | bash
+
+# Package managers
+npm i -g @opencode/cli@latest      # or bun/pnpm/yarn
+brew install anomalyco/tap/opencode-v2 # macOS and Linux (recommended, always up to date)
+brew install opencode              # macOS and Linux (official brew formula, updated less)
+sudo pacman -S opencode            # Arch Linux (Stable)
+paru -S opencode-beta              # Arch Linux (Latest from AUR)
+mise use -g opencode               # Any OS
+nix run github:anomalyco/opencode  # Nix
 ```
 
-To debug WPP requests with visible worker windows:
+> [!TIP]
+> Remove versions older than 0.1.x before installing.
+
+### Desktop App (BETA)
+
+OpenCode is also available as a desktop application. Download it from [opencode.ai/download](https://opencode.ai/download).
+
+| Platform              | Download                           |
+| --------------------- | ---------------------------------- |
+| macOS (Apple Silicon) | `opencode-desktop-mac-arm64.dmg`   |
+| macOS (Intel)         | `opencode-desktop-mac-x64.dmg`     |
+| Windows               | `opencode-desktop-win-x64.exe`     |
+| Linux                 | `.deb`, `.rpm`, or `.AppImage`     |
 
 ```bash
-O1_CODE_SHOW_WORKERS=1 bun run dev:desktop
+# macOS (Homebrew)
+brew install --cask opencode-desktop
 ```
 
-| Area                        | Location                                     |
-| --------------------------- | -------------------------------------------- |
-| Electron app and WPP bridge | [`packages/desktop`](packages/desktop)       |
-| Shared UI and browser panel | [`packages/app`](packages/app)               |
-| Agent browser tools         | [`packages/cm-browser`](packages/cm-browser) |
+#### Installation Directory
 
-Read [AGENTS.md](AGENTS.md) before making changes. Run bridge tests from `packages/desktop` with `bun test src/main/wpp-bridge/`. macOS builds must use `CM_BRAND=1`; signing and packaging instructions are in the [installation guide](packages/desktop/SYSTEM_CLI.md).
+The install script installs OpenCode to `$HOME/.opencode/bin`.
+
+### Agents
+
+OpenCode includes two built-in agents you can switch between with the `Tab` key.
+
+- **build** - Default, full-access agent for development work
+- **plan** - Read-only agent for analysis and code exploration
+  - Denies file edits by default
+  - Asks permission before running bash commands
+  - Ideal for exploring unfamiliar codebases or planning changes
+
+Also included is a **general** subagent for complex searches and multistep tasks.
+This is used internally and can be invoked using `@general` in messages.
+
+Learn more about [agents](https://opencode.ai/docs/agents).
+
+### Documentation
+
+For more info on how to configure OpenCode, [**head over to our docs**](https://opencode.ai/docs).
+
+### Contributing
+
+If you're interested in contributing to OpenCode, please read our [contributing docs](./CONTRIBUTING.md) before submitting a pull request.
+
+### Building on OpenCode
+
+If you are working on a project that's related to OpenCode and is using "opencode" as part of its name, for example "opencode-dashboard" or "opencode-mobile", please add a note to your README to clarify that it is not built by the OpenCode team and is not affiliated with us in any way.
 
 ---
 
-Built on [OpenCode](https://github.com/anomalyco/opencode), with a custom desktop app and WPP integration maintained by Ogilvy One. This fork is independently maintained and is not affiliated with the OpenCode team. Upstream code is [MIT licensed](LICENSE).
+**Join our community** [Discord](https://discord.gg/opencode) | [X.com](https://x.com/opencode)

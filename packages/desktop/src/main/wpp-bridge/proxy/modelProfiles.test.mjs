@@ -33,16 +33,30 @@ const PROJECT_AGENTS = [
   "CM_Gemini-3.7-Flash_Low",
   "CM_Gemini-3.7-Flash_Medium",
   "CM_Gemini-3.7-Flash_High",
+  "CM_Gemini4_Carbon_Low",
+  "CM_Gemini4_Carbon_Medium",
+  "CM_Gemini4_Carbon_High",
+  "CM_Gemini4_Low",
+  "CM_Gemini4_Medium",
+  "CM_Gemini4_High",
 ]
 
 const FAMILIES = [
+  "CM_GPT6.2_Sol",
+  "CM_GPT6.2_Astra",
   "CM_GPT6.1_Sol",
   "CM_GPT6_Sol",
   "CM_GPT6_Astra",
   "CM_GPT-5.6 Sol",
   "CM_Opus5.5",
   "CM_Gemini-3.7-Flash",
+  "CM_Gemini4_Neon",
+  "CM_Gemini4_Carbon",
+  "CM_Gemini4",
 ]
+
+// Families whose fixed-effort agents are callable but never advertised.
+const HIDDEN_ROUTE_FAMILIES = ["CM_GPT6.2_Sol", "CM_GPT6.2_Astra", "CM_GPT6.1_Sol", "CM_Gemini4_Neon"]
 
 describe("CookieMonster model profiles", () => {
   test("exposes the WPP project roster under the exact agent names", () => {
@@ -150,7 +164,17 @@ describe("CookieMonster model profiles", () => {
       "max",
     ])
     expect(Object.keys(MODEL_PROFILES["CM_Gemini-3.7-Flash"].reasoningEfforts)).toEqual(["low", "medium", "high"])
-    for (const model of FAMILIES.slice(1)) {
+    expect(Object.keys(MODEL_PROFILES.CM_Gemini4_Carbon.reasoningEfforts)).toEqual(["low", "medium", "high"])
+    expect(Object.keys(MODEL_PROFILES.CM_Gemini4.reasoningEfforts)).toEqual(["low", "medium", "high"])
+    expect(Object.keys(MODEL_PROFILES["CM_GPT6.2_Sol"].reasoningEfforts)).toEqual([
+      "low",
+      "medium",
+      "high",
+      "xhigh",
+      "max",
+    ])
+    expect(Object.keys(MODEL_PROFILES.CM_Gemini4_Neon.reasoningEfforts)).toEqual(["low", "medium", "high"])
+    for (const model of FAMILIES.filter((id) => !HIDDEN_ROUTE_FAMILIES.includes(id))) {
       for (const agentName of Object.values(MODEL_PROFILES[model].reasoningEfforts)) {
         expect(PROJECT_AGENTS).toContain(agentName)
       }
@@ -163,6 +187,24 @@ describe("CookieMonster model profiles", () => {
     ]) {
       expect(() => resolveRequestModelProfile({ model, reasoning_effort })).toThrow(
         expect.objectContaining({ statusCode: 400, type: "invalid_reasoning_effort" }),
+      )
+    }
+  })
+
+  test("discovers one Astra 6.2 family and keeps its fixed effort routes hidden", () => {
+    const family = MODEL_PROFILES["CM_GPT6.2_Astra"]
+    expect(Object.keys(family.reasoningEfforts)).toEqual(["low", "medium", "high", "xhigh", "max"])
+    expect(listModels().data.filter((model) => model.id.startsWith("CM_GPT6.2_Astra"))).toEqual([
+      { id: "CM_GPT6.2_Astra", object: "model", created: 0, owned_by: "cookiemonster" },
+    ])
+    expect(resolveModelProfile("CM_GPT6.2_Astra").agentName).toBe("CM_GPT6.2_Astra_Medium")
+    for (const agentName of Object.values(family.reasoningEfforts)) {
+      expect(MODEL_IDS).not.toContain(agentName)
+      expect(resolveModelProfile(agentName)).toEqual({ agentName, toolFormat: "xml", commentaryPhase: true })
+    }
+    for (const model of ["CM_GPT6.2_Astra_Auto", "CM_GPT6.2_Astra_Unknown"]) {
+      expect(() => resolveModelProfile(model)).toThrow(
+        expect.objectContaining({ statusCode: 400, type: "invalid_model" }),
       )
     }
   })
