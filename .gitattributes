@@ -28,3 +28,5 @@ packages/core/src/plugin/skill/opencode/** text eol=lf
 packages/httpapi-codegen/test/generated/*.ts text eol=lf
 # The site tests compare source text and humans.txt byte for byte, so Windows checkouts keep LF.
 services/site/** text=auto eol=lf
+# cm-ae.test.ts pins the vendored AE bundle's SHA-256 hashes, so Windows checkouts keep LF.
+packages/desktop/vendor/cm-ae/** text eol=lf
