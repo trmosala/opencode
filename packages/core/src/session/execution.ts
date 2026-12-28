@@ -87,7 +87,7 @@ export const layer = Layer.effect(
     // terminal is the signature of a process that died without teardown (crash, SIGKILL, eviction);
     // recovery is a property of the database, never of a shutdown hook that may not run.
     const claimOnCommit = (sessionID: SessionSchema.ID) => ({
-      commit: () => store.claim(sessionID),
+      commit: (seq: number) => store.claim(sessionID, seq),
     })
     // The report coordinator is built first so the run coordinator's hooks can use it, while its
     // wake and draining dependencies bind late to the coordinator the hooks belong to.

@@ -43,6 +43,31 @@ type PostCommit =
   | { readonly type: "cleanup"; readonly notificationID: SessionMessage.ID }
   | { readonly type: "deliver"; readonly report: Job.SubagentOutboxReport }
 
+export const stopped = Effect.fnUntraced(function* (
+  store: Pick<SessionStore.Interface, "lastAssistantAfter">,
+  sessionID: SessionSchema.ID,
+  reason: string,
+  startedSeq: number | undefined,
+) {
+  // Without this period's start boundary an excerpt could come from an earlier round.
+  const visible =
+    startedSeq === undefined
+      ? undefined
+      : yield* store
+          .lastAssistantAfter({ sessionID, afterSeq: startedSeq, mode: "recovery" })
+          .pipe(Effect.orElseSucceed(() => undefined))
+  return {
+    body: SubagentCompletion.partial(reason, sessionID, visible),
+    report: visible
+      ? {
+          availability: "partial" as const,
+          messageID: visible.id,
+          route: { agent: visible.agent, model: visible.model },
+        }
+      : { availability: "none" as const },
+  }
+})
+
 export const make = (deps: Deps) => {
   const periods = new Map<SessionSchema.ID, Period>()
 
@@ -71,18 +96,7 @@ export const make = (deps: Deps) => {
     if (outcome.type !== "succeeded") {
       const status = outcome.type === "failed" ? "error" : "cancelled"
       const reason = outcome.type === "failed" ? outcome.error.message : "Subagent cancelled"
-      // Without this period's start boundary an excerpt could come from an earlier round.
-      if (startedSeq === undefined) return { status, body: reason, report: none }
-      const visible = yield* deps.store
-        .lastAssistantAfter({ sessionID, afterSeq: startedSeq, mode: "recovery" })
-        .pipe(Effect.orElseSucceed(() => undefined))
-      return {
-        status,
-        body: SubagentCompletion.partial(reason, sessionID, visible),
-        report: visible
-          ? { availability: "partial", messageID: visible.id, route: { agent: visible.agent, model: visible.model } }
-          : none,
-      }
+      return { status, ...(yield* stopped(deps.store, sessionID, reason, startedSeq)) }
     }
     // A corrupt message row must not abort the release or skip the outbox row.
     const assistant = yield* deps.store.lastAssistantAfter({ sessionID, afterSeq: startedSeq }).pipe(Effect.result)

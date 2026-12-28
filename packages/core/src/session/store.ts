@@ -91,7 +91,7 @@ export interface Interface {
    * next boot marks a turn that never completed — its process crashed or shut
    * down mid-turn.
    */
-  readonly claim: (sessionID: Session.ID) => Effect.Effect<void>
+  readonly claim: (sessionID: Session.ID, startedSeq?: number) => Effect.Effect<void>
   /** Releases the claim and resets resume accounting. Terminal events call this on commit. */
   readonly release: (sessionID: Session.ID, wakeThroughSeq?: number) => Effect.Effect<void>
   /**
@@ -153,28 +153,27 @@ const layer = Layer.effect(
     const messageRow = (messageID: SessionMessage.ID) =>
       db.select().from(SessionMessageTable).where(eq(SessionMessageTable.id, messageID)).get().pipe(Effect.orDie)
 
-    // A restart publishes a new execution start, but shutdown did not close the turn.
-    // Use the last durable prompt or idle before that start only for a resumed claim.
-    // Without a trustworthy boundary, stay within the new execution.
+    // Shutdown preserves the original claim, including a first synthetic assignment
+    // with no user or idle row. Older claims can only use a durable turn boundary.
     const recoveryBoundary = Effect.fnUntraced(function* (sessionID: Session.ID, startedSeq: number) {
       const boundary = yield* db
-        .select({ seq: SessionMessageTable.seq })
-        .from(SessionMessageTable)
-        .innerJoin(SessionTable, eq(SessionTable.id, SessionMessageTable.session_id))
-        .where(
+        .select({ start: SessionTable.claim_started_seq, seq: SessionMessageTable.seq })
+        .from(SessionTable)
+        .leftJoin(
+          SessionMessageTable,
           and(
-            eq(SessionMessageTable.session_id, sessionID),
-            isNotNull(SessionTable.time_suspended),
-            gt(SessionTable.resume_attempts, 0),
+            eq(SessionMessageTable.session_id, SessionTable.id),
             lt(SessionMessageTable.seq, startedSeq),
             inArray(SessionMessageTable.type, ["idle", "user"]),
           ),
         )
+        .where(and(eq(SessionTable.id, sessionID), isNotNull(SessionTable.time_suspended)))
         .orderBy(desc(SessionMessageTable.seq))
         .limit(1)
         .get()
         .pipe(Effect.orDie)
-      return boundary?.seq ?? startedSeq
+      if (boundary?.start == null) return boundary?.seq ?? startedSeq
+      return Math.max(boundary.start, boundary.seq ?? boundary.start)
     })
 
     return Service.of({
@@ -315,14 +314,18 @@ const layer = Layer.effect(
             Effect.map((rows) => rows.map((row) => row.sessionID)),
           )
       }),
-      claim: Effect.fn("SessionStore.claim")(function* (sessionID) {
+      claim: Effect.fn("SessionStore.claim")(function* (sessionID, startedSeq) {
         // The null guard makes re-claiming a still-claimed Session a zero-row
         // no-op (a resumed turn re-claims through the same started hook).
         // Claim bookkeeping never counts as user activity: time_updated is
         // pinned so session ordering only moves on real changes.
         yield* db
           .update(SessionTable)
-          .set({ time_suspended: Date.now(), time_updated: sql`${SessionTable.time_updated}` })
+          .set({
+            time_suspended: Date.now(),
+            claim_started_seq: startedSeq ?? null,
+            time_updated: sql`${SessionTable.time_updated}`,
+          })
           .where(and(eq(SessionTable.id, sessionID), isNull(SessionTable.time_suspended)))
           .run()
           .pipe(Effect.orDie)
@@ -333,7 +336,12 @@ const layer = Layer.effect(
         if (wakeThroughSeq !== undefined) yield* SessionInbox.retireWakes(db, sessionID, wakeThroughSeq)
         yield* db
           .update(SessionTable)
-          .set({ time_suspended: null, resume_attempts: 0, time_updated: sql`${SessionTable.time_updated}` })
+          .set({
+            time_suspended: null,
+            claim_started_seq: null,
+            resume_attempts: 0,
+            time_updated: sql`${SessionTable.time_updated}`,
+          })
           .where(eq(SessionTable.id, sessionID))
           .run()
           .pipe(Effect.orDie)
@@ -341,7 +349,12 @@ const layer = Layer.effect(
       releaseOrphanedChildClaims: Effect.fn("SessionStore.releaseOrphanedChildClaims")(() =>
         db
           .update(SessionTable)
-          .set({ time_suspended: null, resume_attempts: 0, time_updated: sql`${SessionTable.time_updated}` })
+          .set({
+            time_suspended: null,
+            claim_started_seq: null,
+            resume_attempts: 0,
+            time_updated: sql`${SessionTable.time_updated}`,
+          })
           .where(
             and(
               isNotNull(SessionTable.time_suspended),

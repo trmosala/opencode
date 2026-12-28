@@ -520,6 +520,26 @@ describe("SessionStore", () => {
     }),
   )
 
+  it.effect("a resumed claim keeps the original start but a new claim cannot reuse its findings", () =>
+    Effect.gen(function* () {
+      const sessionID = Session.ID.make("ses_claim_boundary")
+      yield* seedSessions([{ id: sessionID, updated: 0 }])
+      const store = yield* SessionStore.Service
+      yield* insertAssistant({ sessionID, id: "msg_previous", seq: 3, text: "Previous" })
+      yield* store.claim(sessionID, 4)
+      yield* insertAssistant({ sessionID, id: "msg_saved", seq: 5, text: "Saved" })
+      yield* store.countResume(sessionID)
+      yield* store.claim(sessionID, 6)
+      expect((yield* store.lastAssistantAfter({ sessionID, afterSeq: 6, mode: "recovery" }))?.id).toBe(
+        SessionMessage.ID.make("msg_saved"),
+      )
+      yield* store.release(sessionID)
+      yield* store.claim(sessionID, 7)
+      yield* store.countResume(sessionID)
+      expect(yield* store.lastAssistantAfter({ sessionID, afterSeq: 8, mode: "recovery" })).toBeUndefined()
+    }),
+  )
+
   it.effect("recovery stops at a new user assignment delivered during the same execution", () =>
     Effect.gen(function* () {
       const sessionID = Session.ID.make("ses_steered_report")

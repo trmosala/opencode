@@ -190,6 +190,114 @@ describe("SessionExecution lifecycle", () => {
     }),
   )
 
+  for (const scenario of ["direct", "background", "cancelled", "resumed"] as const) {
+    it.effect(`recovers persisted findings after restart: ${scenario}`, () =>
+      Effect.gen(function* () {
+        const database = yield* Database.Service
+        const bus = yield* Bus.Service
+        const parent = Session.ID.make("ses_report_parent")
+        const child = Session.ID.make("ses_report_child")
+        yield* seedSessions(database, [parent])
+        yield* seedSessions(database, [child], { parent_id: parent, resume_attempts: scenario === "cancelled" ? 0 : 1 })
+        const store = yield* SessionStore.Service
+        yield* bus.publish(
+          SessionEvent.Execution.Started,
+          { sessionID: child },
+          { commit: (seq) => store.claim(child, seq) },
+        )
+        if (scenario === "resumed") {
+          yield* bus.publish(SessionEvent.Synthetic, { sessionID: child, text: "Inspect startup" })
+        } else {
+          yield* seedInbox(database, child, ["steer"])
+          yield* SessionInbox.promote(database.db, bus, child, "steer")
+        }
+        const assistantMessageID = SessionMessage.ID.create()
+        yield* bus.publish(SessionEvent.Step.Started, {
+          sessionID: child,
+          assistantMessageID,
+          agent: Agent.ID.make("explore"),
+          model: { id: ID.make("original"), providerID: Provider.ID.make("fake") },
+          started: 0,
+        })
+        yield* bus.publish(SessionEvent.Text.Started, { sessionID: child, assistantMessageID, ordinal: 1 })
+        yield* bus.publish(SessionEvent.Text.Ended, {
+          sessionID: child,
+          assistantMessageID,
+          ordinal: 1,
+          text: "Startup finding",
+        })
+        const notificationID = SessionMessage.ID.create()
+        const background = scenario === "background" || scenario === "cancelled"
+        if (background) {
+          yield* database.db
+            .insert(JobTable)
+            .values({
+              notification_id: notificationID,
+              id: child,
+              session_id: parent,
+              child_session_id: child,
+              kind: "subagent",
+              title: "Inspect",
+              status: scenario === "cancelled" ? "cancelled" : "running",
+              recovery: {
+                kind: "subagent",
+                parentSessionID: parent,
+                childSessionID: child,
+                agent: "general",
+                description: "Inspect",
+              },
+            })
+            .run()
+            .pipe(Effect.orDie)
+        }
+        const drained: Session.ID[] = []
+        const resumed = yield* Deferred.make<void>()
+        const context = yield* buildExecution(
+          yield* Scope.fork(yield* Effect.scope),
+          ({ sessionID }) => {
+            drained.push(sessionID)
+            if (sessionID !== child) return Effect.void
+            return Deferred.succeed(resumed, undefined).pipe(
+              Effect.andThen(
+                Effect.fail(
+                  new AIError({
+                    reason: new TransportError({ message: "Offline", transport: "http", operation: "request" }),
+                  }),
+                ),
+              ),
+            )
+          },
+          { maxAttempts: scenario === "resumed" ? 2 : 1 },
+        )
+        const restart = Context.get(context, SessionRestart.Service)
+        const execution = Context.get(context, SessionExecution.Service)
+        yield* restart.resumeSuspendedSessions
+        if (scenario === "resumed") yield* Deferred.await(resumed)
+        yield* execution.awaitIdle(child)
+        yield* execution.awaitIdle(parent)
+        yield* restart.resumeSuspendedSessions
+        const notices = yield* SessionInbox.list(database.db, parent)
+        expect(notices).toHaveLength(1)
+        expect(notices[0]).toMatchObject({
+          ...(background ? { id: notificationID } : {}),
+          payload: {
+            text: expect.stringContaining("Startup finding"),
+            metadata: {
+              state: scenario === "cancelled" ? "cancelled" : "error",
+              report: {
+                availability: "partial",
+                messageID: assistantMessageID,
+                route: { agent: "explore", model: { id: "original" } },
+              },
+            },
+          },
+        })
+        expect(drained.filter((id) => id === child)).toHaveLength(scenario === "resumed" ? 1 : 0)
+        expect((yield* claims(database))[child]).toBeFalse()
+      }),
+    )
+  }
+
   it.effect("leaves a child parked when its parent is gone or its restart budget is exhausted", () =>
     Effect.gen(function* () {
       const database = yield* Database.Service
@@ -206,8 +314,11 @@ describe("SessionExecution lifecycle", () => {
         { maxAttempts: 2 },
       )
       yield* Context.get(context, SessionRestart.Service).resumeSuspendedSessions
-      yield* Effect.forEach([exhausted, orphan], Context.get(context, SessionExecution.Service).awaitIdle)
-      expect(drained).toEqual([])
+      yield* Effect.forEach([parent, exhausted, orphan], Context.get(context, SessionExecution.Service).awaitIdle)
+      expect(drained).toEqual([parent])
+      expect(yield* SessionInbox.list(database.db, parent)).toMatchObject([
+        { payload: { metadata: { childID: exhausted, state: "error", report: { availability: "none" } } } },
+      ])
       expect(yield* claims(database)).toEqual({ [parent]: false, [exhausted]: false, [orphan]: false })
       expect(yield* attempts(database, exhausted)).toBe(0)
     }),
