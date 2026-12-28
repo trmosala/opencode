@@ -517,7 +517,8 @@ describe("SubagentTool", () => {
               input: {
                 agent: "reviewer",
                 description: "follow up",
-                prompt: "continue this",
+                prompt: "Summarise the review.",
+                reportOnly: true,
                 sessionID: childID,
                 model: "",
               },
@@ -531,7 +532,11 @@ describe("SubagentTool", () => {
             (yield* sessions.inbox(childID)).flatMap((message) =>
               message.type === "user" ? [message.payload.text] : [],
             ),
-          ).toEqual(["You are a subagent spawned by another session.\nreview this", "continue this"])
+          ).toEqual(["You are a subagent spawned by another session.\nreview this", "Summarise the review."])
+          expect((yield* sessions.inbox(childID)).at(-1)).toMatchObject({
+            type: "user",
+            payload: { metadata: { subagentReportOnly: true } },
+          })
           expect(second).toMatchObject({
             status: "completed",
             output: { status: "running" },
@@ -809,6 +814,134 @@ describe("SubagentTool", () => {
               error: { type: "tool.execution", message },
             })
           }
+        }),
+      ),
+    ),
+  )
+
+  it.live("rejects invalid reporting and model choices before changing or prompting the child", () =>
+    tmpdirScoped().pipe(
+      Effect.flatMap((dir) =>
+        Effect.gen(function* () {
+          const location = Location.Ref.make({ directory: AbsolutePath.make(dir.path) })
+          const sessions = yield* Session.Service
+          const parent = yield* sessions.create({ location, model: parentModel })
+          yield* withSubagent(parent.location)
+          const locations = yield* LocationServiceMap.Service
+          const registry = yield* Tool.Service.pipe(Effect.provide(locations.get(parent.location)))
+          const call = (id: string, input: Record<string, unknown>) =>
+            executeTool(registry, {
+              sessionID: parent.id,
+              ...toolIdentity,
+              call: {
+                type: "tool-call" as const,
+                id,
+                name: SubagentTool.name,
+                input: { agent: "reviewer", description: "review", prompt: "review this", ...input },
+              },
+            })
+
+          expect(yield* call("call-report-missing", { reportOnly: true })).toMatchObject({
+            status: "error",
+            error: { message: "A reporting follow-up requires an existing sessionID." },
+          })
+          for (const maxToolCalls of [0, 1.5, 101]) {
+            expect(yield* call(`call-budget-${maxToolCalls}`, { maxToolCalls })).toMatchObject({ status: "error" })
+          }
+          // An unsupported explicit model on spawn creates no child.
+          expect(yield* call("call-spawn-missing", { model: "test/missing" })).toMatchObject({ status: "error" })
+          expect((yield* sessions.list({ parentID: parent.id })).data).toHaveLength(0)
+
+          const spawned = yield* call("call-spawn-fast", { model: "test/override#fast", maxToolCalls: 100 })
+          const childID = outputSessionID(spawned.metadata)
+          const inbox = yield* sessions.inbox(childID)
+          expect(inbox[0]).toMatchObject({ payload: { metadata: { subagentMaxToolCalls: 100 } } })
+
+          // A rejected resume leaves the child's agent, model and inbox untouched, even when it also switches agent.
+          const resumes = [
+            ["call-conflicting-budget", { agent: "fallback", reportOnly: true, maxToolCalls: 1 }],
+            ["call-resume-variant", { model: "test/override#slow" }],
+            ["call-resume-switch", { agent: "fallback", model: "test/missing" }],
+          ] as const
+          for (const [id, input] of resumes) {
+            expect(yield* call(id, { sessionID: childID, ...input })).toMatchObject({ status: "error" })
+            expect(yield* sessions.get(childID)).toMatchObject({ agent: "reviewer", model: overrideModel })
+            expect(yield* sessions.inbox(childID)).toEqual(inbox)
+          }
+
+          // "default" names a model's base settings; the runner accepts it for every model, including variantless ones.
+          const plain = yield* call("call-default-variant", { model: "test/plain#default" })
+          expect(plain).toMatchObject({ status: "completed", metadata: { status: "running" } })
+          expect((yield* sessions.get(outputSessionID(plain.metadata))).model).toEqual(
+            Model.Ref.make({
+              id: Model.ID.make("plain"),
+              providerID: Provider.ID.make("test"),
+              variant: Model.VariantID.make("default"),
+            }),
+          )
+        }),
+      ),
+    ),
+  )
+
+  it.live("rejects denied delegation before creating, launching or prompting a child", () =>
+    tmpdirScoped().pipe(
+      Effect.flatMap((dir) =>
+        Effect.gen(function* () {
+          const location = Location.Ref.make({ directory: AbsolutePath.make(dir.path) })
+          const sessions = yield* Session.Service
+          const parent = yield* sessions.create({ location, model: parentModel })
+          const child = yield* sessions.create({
+            parentID: parent.id,
+            title: "review",
+            agent: Agent.ID.make("reviewer"),
+            model: childModel,
+          })
+          yield* withSubagent(parent.location)
+          // Session rules apply after the caller agent's blanket allow, so this deny is the effective policy.
+          yield* sessions.setPermissions({
+            sessionID: parent.id,
+            permissions: [{ action: SubagentTool.name, resource: "*", effect: "deny" }],
+          })
+          const locations = yield* LocationServiceMap.Service
+          const registry = yield* Tool.Service.pipe(Effect.provide(locations.get(parent.location)))
+          const jobs = yield* Job.Service
+          const progress: Tool.Metadata[] = []
+          const inbox = yield* sessions.inbox(child.id)
+          const call = (id: string, input: Record<string, unknown>) =>
+            executeTool(registry, {
+              sessionID: parent.id,
+              ...toolIdentity,
+              progress: (update) => Effect.sync(() => progress.push(update)),
+              call: {
+                type: "tool-call" as const,
+                id,
+                name: SubagentTool.name,
+                input: { agent: "reviewer", description: "review", prompt: "denied", ...input },
+              },
+            })
+          const denied = {
+            status: "error",
+            error: { type: "permission.rejected", message: "Permission denied: subagent" },
+          } as const
+
+          expect(yield* call("call-denied-spawn", {})).toEqual(denied)
+          expect((yield* sessions.list({ parentID: parent.id })).data.map((session) => session.id)).toEqual([child.id])
+
+          // A denied resume, including one that would switch agent and model, leaves the child untouched.
+          const resumes = [
+            ["call-denied-resume", {}],
+            ["call-denied-switch", { agent: "fallback", model: "test/override#fast" }],
+          ] as const
+          for (const [id, input] of resumes) {
+            expect(yield* call(id, { sessionID: child.id, ...input })).toEqual(denied)
+            expect(yield* sessions.get(child.id)).toMatchObject({ agent: "reviewer", model: childModel })
+            expect(yield* sessions.inbox(child.id)).toEqual(inbox)
+          }
+          expect(progress).toEqual([])
+          expect(yield* jobs.get(child.id)).toBeUndefined()
+          expect(yield* jobs.pendingBackground).toEqual([])
+          expect((yield* sessions.inbox(parent.id)).filter((item) => item.type === "synthetic")).toEqual([])
         }),
       ),
     ),

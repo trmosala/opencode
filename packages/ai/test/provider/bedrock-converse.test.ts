@@ -367,7 +367,7 @@ describe("Bedrock Converse route", () => {
     }),
   )
 
-  it.effect("keeps tools and omits the unsupported choice when tool choice is none", () =>
+  it.effect("omits tool configuration for text-only requests", () =>
     Effect.gen(function* () {
       const prepared = yield* compileRequest({
         ...baseRequest,
@@ -381,18 +381,116 @@ describe("Bedrock Converse route", () => {
         toolChoice: { type: "none" },
       })
 
-      expect(prepared.body.toolConfig).toMatchObject({
-        tools: [
-          {
-            toolSpec: {
-              name: "lookup",
-              description: "Lookup data",
-              inputSchema: { json: { type: "object", properties: { query: { type: "string" } } } },
-            },
-          },
+      expect(prepared.body.toolConfig).toBeUndefined()
+    }),
+  )
+
+  it.effect("preserves previous findings without native tool blocks on a text-only follow-up", () =>
+    Effect.gen(function* () {
+      const prepared = yield* compileRequest({
+        ...baseRequest,
+        messages: [
+          Message.user("Check the weather"),
+          Message.assistant([ToolCallPart.make({ id: "tool_1", name: "lookup", input: { query: "weather" } })]),
+          Message.tool({ id: "tool_1", name: "lookup", result: { forecast: "sunny" } }),
+          Message.assistant([
+            { type: "reasoning", text: "Checking forecast", providerMetadata: { bedrock: { signature: "sig_1" } } },
+            { type: "text", text: "Forecast checked" },
+          ]),
+          Message.user("Report findings"),
+        ],
+        toolChoice: { type: "none" },
+      })
+      expect(prepared.body.toolConfig).toBeUndefined()
+      expect(prepared.body.messages).toEqual([
+        { role: "user", content: [{ text: "Check the weather" }] },
+        { role: "assistant", content: [{ text: expect.stringContaining("lookup (tool_1)") }] },
+        {
+          role: "user",
+          content: [{ text: expect.stringContaining("tool_1") }, { text: expect.stringContaining("sunny") }],
+        },
+        { role: "assistant", content: [{ text: "Forecast checked" }] },
+        { role: "user", content: [{ text: "Report findings" }] },
+      ])
+    }),
+  )
+
+  it.effect("keeps the report but drops its rewritten-history reasoning when native tools resume", () =>
+    Effect.gen(function* () {
+      const messages = [
+        Message.user("Check the weather"),
+        Message.assistant([ToolCallPart.make({ id: "tool_1", name: "lookup", input: { query: "weather" } })]),
+        Message.tool({ id: "tool_1", name: "lookup", result: { forecast: "sunny" } }),
+        Message.user("Report findings"),
+      ]
+      const report = yield* generateResponse({ ...baseRequest, messages, toolChoice: { type: "none" } }).pipe(
+        Effect.provide(
+          fixedBytes(
+            eventStreamBody(
+              ["messageStart", { role: "assistant" }],
+              ["contentBlockDelta", { contentBlockIndex: 0, delta: { reasoningContent: { text: "Checking" } } }],
+              ["contentBlockDelta", { contentBlockIndex: 0, delta: { reasoningContent: { signature: "report_sig" } } }],
+              ["contentBlockStop", { contentBlockIndex: 0 }],
+              ["contentBlockDelta", { contentBlockIndex: 1, delta: { text: "Sunny today" } }],
+              ["contentBlockStop", { contentBlockIndex: 1 }],
+              ["messageStop", { stopReason: "end_turn" }],
+            ),
+          ),
+        ),
+      )
+      expect(report.reasoning).toBe("Checking")
+      const resumed = yield* compileRequest({
+        ...baseRequest,
+        messages: [...messages, report.message, Message.user("Check tomorrow")],
+        tools: [ToolDefinition.make({ name: "lookup", description: "Lookup data", inputSchema: { type: "object" } })],
+      })
+      expect(resumed.body.messages).toContainEqual({ role: "assistant", content: [{ text: "Sunny today" }] })
+      expect(resumed.body.messages[2]).toEqual({
+        role: "user",
+        content: [
+          { toolResult: { toolUseId: "tool_1", content: [{ json: { forecast: "sunny" } }], status: "success" } },
+          { text: "Report findings" },
         ],
       })
-      expect(prepared.body.toolConfig?.toolChoice).toBeUndefined()
+    }),
+  )
+
+  it.effect("keeps the compacted report without replaying reasoning bound to a temporary instruction", () =>
+    Effect.gen(function* () {
+      const summary = Message.user("<summary>Forecast checked</summary>")
+      const instruction = Message.make({
+        role: "user",
+        content: "Tool call budget exhausted. Report findings.",
+        providerMetadata: { opencode: { temporary: true } },
+      })
+      const report = yield* generateResponse({
+        ...baseRequest,
+        messages: [summary, instruction],
+        toolChoice: { type: "none" },
+      }).pipe(
+        Effect.provide(
+          fixedBytes(
+            eventStreamBody(
+              ["messageStart", { role: "assistant" }],
+              ["contentBlockDelta", { contentBlockIndex: 0, delta: { reasoningContent: { text: "Checking" } } }],
+              ["contentBlockDelta", { contentBlockIndex: 0, delta: { reasoningContent: { signature: "report_sig" } } }],
+              ["contentBlockStop", { contentBlockIndex: 0 }],
+              ["contentBlockDelta", { contentBlockIndex: 1, delta: { reasoningContent: { redactedContent: "AQ==" } } }],
+              ["contentBlockStop", { contentBlockIndex: 1 }],
+              ["contentBlockDelta", { contentBlockIndex: 2, delta: { text: "Sunny today" } }],
+              ["contentBlockStop", { contentBlockIndex: 2 }],
+              ["messageStop", { stopReason: "end_turn" }],
+            ),
+          ),
+        ),
+      )
+      expect(report.reasoning).toBe("Checking")
+      const resumed = yield* compileRequest({
+        ...baseRequest,
+        messages: [summary, report.message, Message.user("Check tomorrow")],
+        tools: [ToolDefinition.make({ name: "lookup", description: "Lookup data", inputSchema: { type: "object" } })],
+      })
+      expect(resumed.body.messages[1]).toEqual({ role: "assistant", content: [{ text: "Sunny today" }] })
     }),
   )
 

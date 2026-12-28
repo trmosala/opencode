@@ -2872,6 +2872,7 @@ export type ConfigEntry =
           project_overlay?: boolean
           opencode_api?: boolean
           mcp_skills?: boolean
+          swarm?: boolean
           compaction_jobs?: boolean
           sqlite_fts?: boolean
           google_ai_plan?: boolean

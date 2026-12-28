@@ -4,7 +4,7 @@ export * as SkillPlugin from "./skill.js"
 
 import { define, type Context } from "@opencode/plugin/effect/plugin"
 import { Document } from "@opencode/schema/config"
-import { Effect } from "effect"
+import { Effect, Stream } from "effect"
 import { AbsolutePath } from "../schema.js"
 import { Skill } from "../skill.js"
 import { Config } from "../config.js"
@@ -14,16 +14,20 @@ import { Global } from "@opencode/util/global"
 import os from "os"
 import opencodeContent from "./skill/opencode.md" with { type: "text" }
 import reportContent from "./skill/report.md" with { type: "text" }
+import swarmContent from "./skill/swarm.md" with { type: "text" }
 import apiContent from "./skill/opencode-api.md" with { type: "text" }
 import { files } from "./skill/opencode/api.js"
 
 export const OpencodeContent = opencodeContent
 export const ReportContent = reportContent
+export const SwarmContent = swarmContent
 
 export const OpencodeDescription =
   "Use this skill for any question about OpenCode itself, including how OpenCode works, using or configuring it, migrating from V1 to V2, troubleshooting it, developing plugins or integrations, using the OpenCode SDK, clients, server, or API, and contributing to the OpenCode codebase. Also use it for OpenCode agents, commands, skills, tools, permissions, MCP servers, providers, models, themes, keybinds, formatters, the CLI, TUI, desktop app, and web app."
 const REPORT_DESCRIPTION =
   "Use when the user wants to report an opencode issue or bug. Collect standard diagnostics, add user-specific reproduction context, and publish the issue with GitHub CLI."
+const SWARM_DESCRIPTION =
+  "Use only when the user explicitly asks to delegate work to several subagents or run a swarm. Plans the split, briefs distinct specialists with versioned shared references, bounds budgets, schedules on completion notifications, verifies blind and returns a compact handover. Do not use when delegation was not requested."
 
 export const Plugin = define({
   id: "opencode.skill",
@@ -32,7 +36,13 @@ export const Plugin = define({
     const environment = yield* Environment.Service
     // The API section and its files describe `opencode://` fetch, which only a local environment has.
     const api = environment.id === Environment.localID && (yield* Flag.enabled("opencode_api"))
+    const flags = yield* Flag.Service
     const skills = yield* Skill.Service
+    yield* flags.changes().pipe(
+      Stream.filter((keys) => keys.has("swarm")),
+      Stream.runForEach(() => skills.reload()),
+      Effect.forkScoped({ startImmediately: true }),
+    )
     // Skill.Service rather than ctx.skill, whose editor can't add a skill's files.
     yield* skills.transform((editor) => {
       editor.add(
@@ -55,6 +65,16 @@ export const Plugin = define({
           description: REPORT_DESCRIPTION,
           path: AbsolutePath.make("skill://report/SKILL.md"),
           content: reportContent,
+        }),
+      )
+      if (!flags.current().swarm.enabled) return
+      editor.add(
+        Skill.Info.make({
+          id: Skill.ID.make("swarm"),
+          name: Skill.Name.make("Swarm"),
+          description: SWARM_DESCRIPTION,
+          path: AbsolutePath.make("skill://swarm/SKILL.md"),
+          content: SwarmContent,
         }),
       )
     })

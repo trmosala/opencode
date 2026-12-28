@@ -287,7 +287,9 @@ const lowerToolChoice = (toolChoice: NonNullable<LLMRequest["toolChoice"]>) =>
     tool: (name) => ({ tool: { name } }) as const,
   })
 
-const providerMetadata = (key: string, metadata: Record<string, unknown>): ProviderMetadata => ({ [key]: metadata })
+const reasoningMetadata = (state: ParserState, metadata: Record<string, unknown>): ProviderMetadata => ({
+  [state.providerMetadataKey]: state.temporaryHistory ? { ...metadata, temporaryHistory: true } : metadata,
+})
 
 const reasoningSignature = (part: ReasoningPart, providerMetadataKey: string) => {
   const metadata = part.providerMetadata?.[providerMetadataKey]
@@ -351,6 +353,15 @@ const lowerToolResult = Effect.fnUntraced(function* (
 // Keep Claude and Nova tool-result images inline; put other models' images beside the result.
 const keepToolImagesInline = (id: string) => id.includes("anthropic.claude-") || id.includes("amazon.nova-")
 
+// Bedrock binds reasoning to the exact conversation, including the representation of tool history.
+const rewritesToolHistory = (request: LLMRequest) =>
+  request.toolChoice?.type === "none" &&
+  request.messages.some(
+    (message) =>
+      message.role === "tool" ||
+      (message.role === "assistant" && message.content.some((part) => part.type === "tool-call")),
+  )
+
 const lowerMessages = Effect.fnUntraced(function* (request: LLMRequest, breakpoints: BedrockCache.Breakpoints) {
   const messages: BedrockMessage[] = []
   const documentNames = new Set<string>()
@@ -358,6 +369,7 @@ const lowerMessages = Effect.fnUntraced(function* (request: LLMRequest, breakpoi
   const normalizeID = request.model.id.includes("mistral.") ? MistralToolID.normalizer(request) : (id: string) => id
   const providerMetadataKey = Api.record(request.model.api).metadataKey ?? request.model.provider
   const hoistImages = !keepToolImagesInline(request.model.id)
+  const rewriteTools = rewritesToolHistory(request)
   // Bedrock expects parallel tool results before any images hoisted beside them.
   const pendingImages: BedrockMedia.ImageBlock[] = []
   const flushImages = () => {
@@ -413,6 +425,7 @@ const lowerMessages = Effect.fnUntraced(function* (request: LLMRequest, breakpoi
           continue
         }
         if (part.type === "reasoning") {
+          if (rewriteTools || part.providerMetadata?.[providerMetadataKey]?.temporaryHistory === true) continue
           const signature = reasoningSignature(part, providerMetadataKey)
           const redactedData = reasoningRedactedData(part, providerMetadataKey)
           if (signature === undefined && redactedData !== undefined) {
@@ -424,7 +437,12 @@ const lowerMessages = Effect.fnUntraced(function* (request: LLMRequest, breakpoi
           continue
         }
         if (part.type === "tool-call") {
-          content.push(lowerToolCall(part, normalizeID))
+          // Converse requires toolConfig for native tool history. Keep the evidence on text-only steps.
+          content.push(
+            rewriteTools
+              ? { text: `Previous call ${part.name} (${part.id}): ${ProviderShared.encodeJson(part.input)}` }
+              : lowerToolCall(part, normalizeID),
+          )
           continue
         }
       }
@@ -434,6 +452,15 @@ const lowerMessages = Effect.fnUntraced(function* (request: LLMRequest, breakpoi
 
     const content: BedrockUserBlock[] = []
     for (const part of message.content) {
+      if (rewriteTools) {
+        content.push({ text: `Previous ${part.result.type === "error" ? "error" : "result"} (${part.id}):` })
+        for (const item of yield* lowerToolResultContent(part, documentNames)) {
+          content.push("json" in item ? { text: ProviderShared.encodeJson(item.json) } : item)
+        }
+        const cachePoint = BedrockCache.block(breakpoints, part.cache)
+        if (cachePoint) content.push(cachePoint)
+        continue
+      }
       const result = yield* lowerToolResult(part, documentNames, normalizeID)
       const images: BedrockMedia.ImageBlock[] = hoistImages
         ? result.toolResult.content.filter((item) => "image" in item)
@@ -592,11 +619,10 @@ const fromRequest = Effect.fn("BedrockConverse.fromRequest")(function* (request:
   // tools → system → messages order to favour the highest-impact prefixes.
   const breakpoints = BedrockCache.breakpoints(request.model)
   const toolConfig = (() => {
-    if (definitions.length === 0) return undefined
+    // Converse has no native "none": sending definitions would still allow calls.
+    if (definitions.length === 0 || request.toolChoice?.type === "none") return undefined
     return {
       tools: lowerTools(breakpoints, definitions),
-      // Converse has no native "none". Keep definitions stable for prompt
-      // caching and omit only the unsupported choice.
       toolChoice,
     }
   })()
@@ -690,6 +716,7 @@ const mapUsage = (usage: BedrockUsageSchema | undefined, providerMetadataKey: st
 
 interface ParserState {
   readonly providerMetadataKey: string
+  readonly temporaryHistory: boolean
   readonly tools: ToolStream.State<number>
   // Bedrock splits the finish into `messageStop` (carries `stopReason`) and
   // `metadata` (carries usage). Hold both in state so `onHalt` can emit exactly
@@ -765,9 +792,9 @@ const step = (state: ParserState, event: BedrockEvent) =>
       const redactedChunks = state.reasoningRedactedContent[index] ?? []
       if (redactedChunk !== undefined) redactedChunks.push(redactedChunk)
       const metadata = (() => {
-        if (reasoning.signature) return providerMetadata(state.providerMetadataKey, { signature: reasoning.signature })
+        if (reasoning.signature) return reasoningMetadata(state, { signature: reasoning.signature })
         if (redactedChunk === undefined && reasoning.data !== undefined)
-          return providerMetadata(state.providerMetadataKey, { redactedData: reasoning.data })
+          return reasoningMetadata(state, { redactedData: reasoning.data })
       })()
       const lifecycle = (() => {
         if (reasoning.text !== undefined || metadata !== undefined)
@@ -821,10 +848,10 @@ const step = (state: ParserState, event: BedrockEvent) =>
         if (resultEvents.length) return Lifecycle.start(state.lifecycle)
         const metadata = (() => {
           const signature = state.reasoningSignatures[index]
-          if (signature) return providerMetadata(state.providerMetadataKey, { signature })
+          if (signature) return reasoningMetadata(state, { signature })
           const redactedContent = state.reasoningRedactedContent[index]
           if (redactedContent)
-            return providerMetadata(state.providerMetadataKey, {
+            return reasoningMetadata(state, {
               redactedData: encodeRedactedContent(redactedContent),
             })
         })()
@@ -916,10 +943,7 @@ const onHalt = (state: ParserState): ReadonlyArray<StreamEvent> => {
       current,
       events,
       `reasoning-${index}`,
-      providerMetadata(
-        state.providerMetadataKey,
-        signature ? { signature } : { redactedData: encodeRedactedContent(chunks) },
-      ),
+      reasoningMetadata(state, signature ? { signature } : { redactedData: encodeRedactedContent(chunks) }),
     )
   }, state.lifecycle)
   Lifecycle.finish(lifecycle, events, {
@@ -947,6 +971,12 @@ export const protocol = Protocol.make({
     event: BedrockEventStream.Frame.pipe(Schema.decodeTo(BedrockEvent)),
     initial: (request) => ({
       providerMetadataKey: Api.record(request.model.api).metadataKey ?? request.model.provider,
+      // Temporary final instructions disappear from the next turn even after compaction removed all tools.
+      temporaryHistory:
+        rewritesToolHistory(request) ||
+        request.messages.some(
+          (message) => message.role === "user" && message.providerMetadata?.opencode?.temporary === true,
+        ),
       tools: ToolStream.empty<number>(),
       finish: undefined,
       usage: undefined,

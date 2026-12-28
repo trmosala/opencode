@@ -20413,6 +20413,9 @@
               "mcp_skills": {
                 "type": "boolean"
               },
+              "swarm": {
+                "type": "boolean"
+              },
               "compaction_jobs": {
                 "type": "boolean"
               },

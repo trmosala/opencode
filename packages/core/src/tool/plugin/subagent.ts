@@ -41,6 +41,14 @@ export const Input = Schema.Struct({
   sessionID: Schema.optionalKey(SessionSchema.ID).annotate({
     description: "Send a follow-up to an existing subagent, running or finished. Omit to start a new one.",
   }),
+  maxToolCalls: Schema.optionalKey(Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 100 }))).annotate({
+    description:
+      "Limit top-level local tool calls for this assignment (1-100), including parallel and failed calls. Each new prompt replaces the limit. Omit for reportOnly.",
+  }),
+  reportOnly: Schema.optionalKey(Schema.Boolean).annotate({
+    description:
+      "With sessionID, request a text report from existing findings. Disables further tool calls for that turn. Omit when asking the child to do more work.",
+  }),
 })
 
 export const Output = Schema.Struct({
@@ -79,6 +87,10 @@ export const Plugin = {
           output: Output,
           execute: (input, context) =>
             Effect.gen(function* () {
+              if (input.reportOnly && !input.sessionID)
+                return yield* new ToolFailure({ message: "A reporting follow-up requires an existing sessionID." })
+              if (input.reportOnly && input.maxToolCalls !== undefined)
+                return yield* new ToolFailure({ message: "Omit maxToolCalls for a reporting follow-up." })
               const parent = yield* sessions
                 .get(context.sessionID)
                 .pipe(
@@ -165,6 +177,10 @@ export const Plugin = {
               yield* sessions
                 .prompt({
                   sessionID: child.id,
+                  ...(input.reportOnly ? { metadata: { subagentReportOnly: true } } : {}),
+                  ...(input.maxToolCalls === undefined
+                    ? {}
+                    : { metadata: { subagentMaxToolCalls: input.maxToolCalls } }),
                   text:
                     existing === undefined
                       ? ["You are a subagent spawned by another session.", input.prompt].join("\n")
@@ -262,7 +278,12 @@ export const resolveModelRef = Effect.fn("SubagentTool.resolveModel")(function* 
         : `Model "${ref.providerID}/${ref.id}" is not available. Use the models tool to see what is available.`,
     })
   }
-  if (ref.variant !== undefined && !model.variants.some((variant) => variant.id === ref.variant))
+  // "default" selects the model's base settings, which ModelResolver.withVariant accepts for every model.
+  if (
+    ref.variant !== undefined &&
+    ref.variant !== "default" &&
+    !model.variants.some((variant) => variant.id === ref.variant)
+  )
     return yield* new ToolFailure({
       message:
         model.variants.length === 0
