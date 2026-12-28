@@ -57,6 +57,24 @@
       "dependsOn": ["transit"],
       "outputs": []
     },
+    "@opencode/core#test": {
+      "dependsOn": ["transit"],
+      "inputs": ["$TURBO_DEFAULT$", "$TURBO_ROOT$/script/swarm/profiles.example.json"],
+      "outputs": []
+    },
+    "@opencode/script#test": {
+      "dependsOn": ["transit"],
+      "inputs": ["$TURBO_DEFAULT$", "$TURBO_ROOT$/script/swarm/**"],
+      "outputs": []
+    },
+    "@opencode/script#typecheck": {
+      "dependsOn": ["transit"],
+      "inputs": ["$TURBO_DEFAULT$", "$TURBO_ROOT$/script/swarm/**/*.ts"]
+    },
+    "@opencode/script#typecheck:tsc": {
+      "dependsOn": ["transit"],
+      "inputs": ["$TURBO_DEFAULT$", "$TURBO_ROOT$/script/swarm/**/*.ts"]
+    },
     "@opencode/desktop#test": {
       "outputs": [],
       "cache": false

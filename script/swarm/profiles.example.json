@@ -1,0 +1,37 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "agents": {
+    "swarm-investigate": {
+      "description": "Swarm investigator. Reads and searches code and the web to gather evidence with path:line references. Does not edit files, run shell commands or launch subagents.",
+      "mode": "subagent",
+      "steps": 15,
+      "permissions": [
+        { "action": "edit", "resource": "*", "effect": "deny" },
+        { "action": "shell", "resource": "*", "effect": "deny" },
+        { "action": "subagent", "resource": "*", "effect": "deny" },
+        { "action": "question", "resource": "*", "effect": "deny" }
+      ]
+    },
+    "swarm-implement": {
+      "description": "Swarm implementer. Makes the scoped code change named in its brief, using existing edit and shell permissions. Does not browse the web or launch subagents.",
+      "mode": "subagent",
+      "steps": 40,
+      "permissions": [
+        { "action": "webfetch", "resource": "*", "effect": "deny" },
+        { "action": "websearch", "resource": "*", "effect": "deny" },
+        { "action": "subagent", "resource": "*", "effect": "deny" },
+        { "action": "question", "resource": "*", "effect": "deny" }
+      ]
+    },
+    "swarm-verify": {
+      "description": "Swarm verifier. Independently checks a claimed change by reading code and running checks with existing shell permissions. Does not edit files or launch subagents.",
+      "mode": "subagent",
+      "steps": 20,
+      "permissions": [
+        { "action": "edit", "resource": "*", "effect": "deny" },
+        { "action": "subagent", "resource": "*", "effect": "deny" },
+        { "action": "question", "resource": "*", "effect": "deny" }
+      ]
+    }
+  }
+}
