@@ -1,6 +1,6 @@
 export * as SessionStore from "./store.js"
 
-import { and, asc, desc, eq, gt, isNotNull, isNull, lt, notInArray, or, sql, type SQL } from "drizzle-orm"
+import { and, asc, desc, eq, gt, inArray, isNotNull, isNull, lt, notInArray, or, sql, type SQL } from "drizzle-orm"
 import { Context, Effect, Layer, Option, Schema } from "effect"
 import { Model } from "@opencode/schema/model"
 import { Project } from "@opencode/schema/project"
@@ -63,13 +63,14 @@ export interface Interface {
   /** The model the Session's latest assistant message ran on, read without loading the message. */
   readonly lastModel: (sessionID: Session.ID) => Effect.Effect<Model.Ref | undefined>
   /**
-   * The newest completed, error-free assistant message above the sequence
-   * bound. Reads newest-first in pages so a long run of incomplete steps does
-   * not decode the whole history.
+   * The newest completed, error-free assistant message above the sequence bound.
+   * Recovery selects the newest visible text, including interrupted and failed steps.
+   * For a resumed claim it can also recover text from the same turn before restart.
    */
   readonly lastAssistantAfter: (input: {
     readonly sessionID: Session.ID
     readonly afterSeq?: number
+    readonly mode?: "recovery"
   }) => Effect.Effect<SessionMessage.Assistant | undefined, MessageDecodeError>
   readonly message: (
     messageID: SessionMessage.ID,
@@ -90,7 +91,7 @@ export interface Interface {
    * next boot marks a turn that never completed — its process crashed or shut
    * down mid-turn.
    */
-  readonly claim: (sessionID: Session.ID) => Effect.Effect<void>
+  readonly claim: (sessionID: Session.ID, startedSeq?: number) => Effect.Effect<void>
   /** Releases the claim and resets resume accounting. Terminal events call this on commit. */
   readonly release: (sessionID: Session.ID, wakeThroughSeq?: number) => Effect.Effect<void>
   /**
@@ -151,6 +152,50 @@ const layer = Layer.effect(
 
     const messageRow = (messageID: SessionMessage.ID) =>
       db.select().from(SessionMessageTable).where(eq(SessionMessageTable.id, messageID)).get().pipe(Effect.orDie)
+
+    // Legacy runners persisted this exact notice without marking it as a continuation.
+    const legacyNotice =
+      "Your last response hit the output token limit (stop reason: length). Do not apologize, recap, or repeat yourself. Break the remaining work into smaller pieces."
+    const legacyContinuation = sql`json_extract(${SessionMessageTable.data}, '$.text') is ${legacyNotice} and (
+      select previous.type = 'assistant' and json_extract(previous.data, '$.finish') is 'length'
+      from ${SessionMessageTable} as previous
+      where previous.session_id = ${SessionMessageTable.session_id} and previous.seq < ${SessionMessageTable.seq}
+      order by previous.seq desc limit 1
+    ) is 1`
+
+    // A queued synthetic assignment can advance the claim within one execution.
+    // Only recovery may look back before a restart to find interrupted output.
+    const reportBoundary = Effect.fnUntraced(function* (sessionID: Session.ID, startedSeq: number, recovery: boolean) {
+      const boundary = yield* db
+        .select({ start: SessionTable.claim_started_seq, seq: SessionMessageTable.seq })
+        .from(SessionTable)
+        .leftJoin(
+          SessionMessageTable,
+          and(
+            eq(SessionMessageTable.session_id, SessionTable.id),
+            lt(SessionMessageTable.seq, startedSeq),
+            or(
+              inArray(SessionMessageTable.type, ["idle", "user"]),
+              // Older claims lost the delivery mode. Only cross known notices within the assignment.
+              and(
+                isNull(SessionTable.claim_started_seq),
+                eq(SessionMessageTable.type, "synthetic"),
+                sql`json_extract(${SessionMessageTable.data}, '$.metadata.notice') is not 'restart'`,
+                sql`not (${legacyContinuation})`,
+              ),
+            ),
+          ),
+        )
+        .where(and(eq(SessionTable.id, sessionID), isNotNull(SessionTable.time_suspended)))
+        .orderBy(desc(SessionMessageTable.seq))
+        .limit(1)
+        .get()
+        .pipe(Effect.orDie)
+      if (!boundary) return startedSeq
+      if (!recovery) return Math.max(startedSeq, boundary.start ?? startedSeq)
+      if (boundary.start != null) return Math.max(boundary.start, boundary.seq ?? boundary.start)
+      return boundary.seq ?? startedSeq
+    })
 
     return Service.of({
       get: Effect.fnUntraced(function* (sessionID) {
@@ -223,6 +268,10 @@ const layer = Layer.effect(
         return row?.model ? Option.getOrUndefined(decodeModelRef(row.model)) : undefined
       }),
       lastAssistantAfter: Effect.fn("SessionStore.lastAssistantAfter")(function* (input) {
+        const after =
+          input.afterSeq === undefined
+            ? undefined
+            : yield* reportBoundary(input.sessionID, input.afterSeq, input.mode === "recovery")
         let cursorSeq: number | undefined
         while (true) {
           const rows = yield* db
@@ -231,8 +280,10 @@ const layer = Layer.effect(
             .where(
               and(
                 eq(SessionMessageTable.session_id, input.sessionID),
-                eq(SessionMessageTable.type, "assistant"),
-                input.afterSeq === undefined ? undefined : gt(SessionMessageTable.seq, input.afterSeq),
+                after === undefined
+                  ? eq(SessionMessageTable.type, "assistant")
+                  : inArray(SessionMessageTable.type, ["assistant", "user"]),
+                after === undefined ? undefined : gt(SessionMessageTable.seq, after),
                 cursorSeq === undefined ? undefined : lt(SessionMessageTable.seq, cursorSeq),
               ),
             )
@@ -240,11 +291,24 @@ const layer = Layer.effect(
             .limit(20)
             .all()
             .pipe(Effect.orDie)
-          for (const message of yield* SessionHistory.decodeMessageRows(db, rows)) {
-            if (message.type === "assistant" && message.time.completed !== undefined && message.error === undefined)
-              return message
+          // One execution can deliver multiple assignments. Never hydrate or report across the latest prompt.
+          const boundary = rows.findIndex((row) => row.type === "user")
+          const candidates = boundary === -1 ? rows : rows.slice(0, boundary)
+          // Reports and agent selection only read text and metadata. Decode before touching any tool media.
+          const page = yield* SessionHistory.withParts(db, candidates)
+          for (const row of page) {
+            const decode = SessionHistory.decodeMessageRow(row)
+            const message = yield* input.mode === "recovery"
+              ? decode.pipe(Effect.orElseSucceed(() => undefined))
+              : decode
+            if (message?.type !== "assistant") continue
+            if (input.mode === "recovery") {
+              if (message.content.some((part) => part.type === "text" && part.text.trim().length > 0)) return message
+              continue
+            }
+            if (message.time.completed !== undefined && message.error === undefined) return message
           }
-          if (rows.length < 20) return undefined
+          if (boundary !== -1 || rows.length < 20) return undefined
           cursorSeq = rows[rows.length - 1]!.seq
         }
       }),
@@ -271,14 +335,18 @@ const layer = Layer.effect(
             Effect.map((rows) => rows.map((row) => row.sessionID)),
           )
       }),
-      claim: Effect.fn("SessionStore.claim")(function* (sessionID) {
+      claim: Effect.fn("SessionStore.claim")(function* (sessionID, startedSeq) {
         // The null guard makes re-claiming a still-claimed Session a zero-row
         // no-op (a resumed turn re-claims through the same started hook).
         // Claim bookkeeping never counts as user activity: time_updated is
         // pinned so session ordering only moves on real changes.
         yield* db
           .update(SessionTable)
-          .set({ time_suspended: Date.now(), time_updated: sql`${SessionTable.time_updated}` })
+          .set({
+            time_suspended: Date.now(),
+            claim_started_seq: startedSeq ?? null,
+            time_updated: sql`${SessionTable.time_updated}`,
+          })
           .where(and(eq(SessionTable.id, sessionID), isNull(SessionTable.time_suspended)))
           .run()
           .pipe(Effect.orDie)
@@ -289,7 +357,12 @@ const layer = Layer.effect(
         if (wakeThroughSeq !== undefined) yield* SessionInbox.retireWakes(db, sessionID, wakeThroughSeq)
         yield* db
           .update(SessionTable)
-          .set({ time_suspended: null, resume_attempts: 0, time_updated: sql`${SessionTable.time_updated}` })
+          .set({
+            time_suspended: null,
+            claim_started_seq: null,
+            resume_attempts: 0,
+            time_updated: sql`${SessionTable.time_updated}`,
+          })
           .where(eq(SessionTable.id, sessionID))
           .run()
           .pipe(Effect.orDie)
@@ -297,7 +370,12 @@ const layer = Layer.effect(
       releaseOrphanedChildClaims: Effect.fn("SessionStore.releaseOrphanedChildClaims")(() =>
         db
           .update(SessionTable)
-          .set({ time_suspended: null, resume_attempts: 0, time_updated: sql`${SessionTable.time_updated}` })
+          .set({
+            time_suspended: null,
+            claim_started_seq: null,
+            resume_attempts: 0,
+            time_updated: sql`${SessionTable.time_updated}`,
+          })
           .where(
             and(
               isNotNull(SessionTable.time_suspended),

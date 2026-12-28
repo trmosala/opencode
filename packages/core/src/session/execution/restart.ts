@@ -4,7 +4,9 @@ import { Cause, Context, Deferred, Effect, Exit, Layer, Option, Schema } from "e
 import { isReadonlyArrayNonEmpty } from "effect/Array"
 import { and, asc, eq, inArray, sql } from "drizzle-orm"
 import { makeGlobalNode } from "@opencode/util/effect/app-node"
+import { Automation } from "@opencode/schema/automation"
 import { ID } from "@opencode/schema/shell"
+import { SubagentReport } from "./subagent-report.js"
 import { Agent } from "../../agent.js"
 import { BlobStore } from "../../blob-store.js"
 import { Bus } from "../../bus.js"
@@ -195,19 +197,60 @@ export const layer = (options?: Options) =>
         )
       })
 
-      const prepareResume = Effect.fnUntraced(function* (sessionID: SessionSchema.ID) {
+      // Restart terminals bypass the coordinator. Persist the same excerpt and route
+      // before releasing the claim, then let the sweep deliver after commit.
+      const settleStopped = Effect.fnUntraced(function* (
+        sessionID: SessionSchema.ID,
+        status: "error" | "cancelled",
+        job?: ResumableSubagent,
+      ) {
+        const result: { report?: Job.SubagentOutboxReport } = {}
+        const commit = (seq: number) =>
+          Effect.gen(function* () {
+            const child = yield* store.get(sessionID)
+            if (
+              child?.parentID &&
+              (job || (!Automation.isRunSession(sessionID) && !CodeModeAgents.sessionMarker(sessionID, child.metadata)))
+            ) {
+              const reason = status === "error" ? RESUME_EXHAUSTED.message : "Subagent cancelled"
+              const stopped = yield* SubagentReport.stopped(store, sessionID, reason, seq)
+              const recovery = job?.recovery ?? {
+                kind: "subagent" as const,
+                childSessionID: sessionID,
+                parentSessionID: child.parentID,
+                agent: child.agent ?? "subagent",
+                description: child.title ?? "Subagent",
+              }
+              result.report = {
+                notificationID: job?.background.notificationID ?? SessionMessage.ID.create(),
+                recovery: { ...recovery, report: stopped.report },
+                status,
+                error: stopped.body,
+              }
+              yield* jobs.recordSubagentReport(result.report)
+            }
+            yield* store.release(sessionID, seq)
+          })
+        if (status === "error") {
+          yield* bus.publish(SessionEvent.Execution.Failed, { sessionID, error: RESUME_EXHAUSTED }, { commit })
+        } else {
+          yield* bus.publish(SessionEvent.Execution.Interrupted, { sessionID, reason: "user" }, { commit })
+        }
+        return result.report
+      })
+
+      const prepareResume = Effect.fnUntraced(function* (
+        sessionID: SessionSchema.ID,
+        notices: Notices,
+        job?: ResumableSubagent,
+      ) {
         // Durable before the resume runs, so a crash inside the resumed turn is
         // counted by the next sweep and the budget cannot be dodged.
         const attempts = yield* store.countResume(sessionID)
         if (attempts === undefined) return false
         if (attempts > maxAttempts) {
-          // Terminalize instead: the release hook clears the claim and resets the
-          // counter atomically with the terminal event.
-          yield* bus.publish(
-            SessionEvent.Execution.Failed,
-            { sessionID, error: RESUME_EXHAUSTED },
-            { commit: (seq) => store.release(sessionID, seq) },
-          )
+          const report = yield* settleStopped(sessionID, "error", job)
+          if (report) yield* deliverSubagentSafe(notices, report.notificationID, report.recovery, report)
           return false
         }
         yield* bus.publish(SessionEvent.Synthetic, {
@@ -1227,18 +1270,8 @@ export const layer = (options?: Options) =>
         }
 
         if (yield* execution.isActive(recovery.childSessionID)) return false
-        // prepareResume publishes Execution.Failed directly on the bus outside the
-        // coordinator, so the settle hook never reports an exhausted child.
-        if (!(yield* prepareResume(recovery.childSessionID))) {
-          yield* deliverSubagentSafe(notices, background.notificationID, recovery, {
-            status: "error",
-            error: RESUME_EXHAUSTED.message,
-          })
-          return false
-        }
-        // Defer the start until every suspended session has counted its attempt; a fast
-        // resumed child settling in Phase 1 would wake its parent past that budget.
-        return true
+        // Defer the start until every suspended session has counted its attempt.
+        return yield* prepareResume(recovery.childSessionID, notices, { background, recovery })
       })
 
       type ResumableSubagent = {
@@ -1321,11 +1354,17 @@ export const layer = (options?: Options) =>
           // Job.cancel persists the cancellation before interrupting the execution. A crash
           // in between leaves its claim behind. Settlement writes an error to the
           // outbox atomically with release; such an older report can coexist with a new claim.
-          for (const { status, recovery, error } of pending) {
-            if (status !== "cancelled" || recovery.kind !== "subagent" || error !== undefined) continue
-            if (!active.has(recovery.childSessionID) && !children.has(recovery.childSessionID)) {
-              yield* store.release(recovery.childSessionID)
-            }
+          const claimed = new Set(yield* store.listSuspended())
+          for (const [index, background] of pending.entries()) {
+            const recovery = background.recovery
+            if (background.status !== "cancelled" || recovery.kind !== "subagent" || background.error !== undefined)
+              continue
+            const id = recovery.childSessionID
+            if (active.has(id) || children.has(id) || !claimed.has(id)) continue
+            if ((yield* store.get(id))?.parentID !== recovery.parentSessionID) continue
+            const report = yield* settleStopped(id, "cancelled", { background, recovery })
+            claimed.delete(id)
+            if (report) pending[index] = { id: background.id, ...report }
           }
           // Early notices wait for recovery's accounting, including Sessions that exhaust their budget. Dead workers
           // are left out: their calls are cleaned below, never resumed.
@@ -1697,7 +1736,7 @@ export const layer = (options?: Options) =>
                 if (!keptAgentChild(session)) yield* store.release(sessionID)
                 return false
               }
-              return yield* prepareResume(sessionID)
+              return yield* prepareResume(sessionID, notices)
             }),
           )
           yield* Effect.forEach(

@@ -1,5 +1,6 @@
 import { Agent } from "@opencode/schema/agent"
 import { VideoID } from "@opencode/schema/generate"
+import { Model } from "@opencode/schema/model"
 import { Tool } from "@opencode/schema/tool"
 import { Schema } from "effect"
 import { Environment } from "../environment/index.js"
@@ -61,6 +62,16 @@ export const RecoverySchema = Schema.Union([
   Schema.Struct({
     ...subagent,
     parentSessionID: SessionSchema.ID,
+    report: Schema.optionalKey(
+      Schema.Union([
+        Schema.Struct({ availability: Schema.Literal("none") }),
+        Schema.Struct({
+          availability: Schema.Literals(["full", "partial"]),
+          messageID: SessionMessage.ID,
+          route: Schema.optionalKey(Schema.Struct({ agent: Agent.ID, model: Model.Ref })),
+        }),
+      ]),
+    ),
     outstanding: Schema.optionalKey(Schema.Array(OutstandingItem)),
   }),
 ])

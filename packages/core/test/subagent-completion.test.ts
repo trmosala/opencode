@@ -94,6 +94,8 @@ describe("SubagentCompletion", () => {
       yield* SubagentCompletion.deliver(sessions, jobs, { status: "completed", output: "All done", recovery })
 
       expect(sent).toHaveLength(4)
+      // Legacy outbox rows have no report snapshot, even when their body contains text.
+      for (const item of sent) expect(item.metadata).not.toHaveProperty("report")
       expect(sent[0]?.text).toBe(
         [
           '<background-result kind="subagent" sessionID="ses_deliver_child" state="running" description="Deliver report">',

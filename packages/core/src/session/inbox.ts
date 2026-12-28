@@ -1,6 +1,6 @@
 export * as SessionInbox from "./inbox.js"
 
-import { and, asc, eq, lte, or } from "drizzle-orm"
+import { and, asc, eq, isNotNull, lte, or, sql } from "drizzle-orm"
 import { absurd, Array, Context, DateTime, Effect, Layer, Schema } from "effect"
 import { makeGlobalNode } from "@opencode/util/effect/app-node"
 import {
@@ -27,7 +27,7 @@ import { SessionBlob } from "./blob.js"
 import { SessionMessage } from "./message.js"
 import { SessionSchema } from "./schema.js"
 import { SessionStored } from "./stored.js"
-import { SessionInboxTable, SessionMessageTable } from "./sql.js"
+import { SessionInboxTable, SessionMessageTable, SessionTable } from "./sql.js"
 import { SessionHistory } from "./history.js"
 
 type DatabaseService = Database.Interface["db"]
@@ -595,10 +595,23 @@ const publish = Effect.fn("SessionInbox.publish")(function* (
     items,
     (item) =>
       bus
-        .publish(SessionEvent.InboxDelivered, {
-          sessionID,
-          inboxID: item.id,
-        })
+        .publish(
+          SessionEvent.InboxDelivered,
+          { sessionID, inboxID: item.id },
+          {
+            // A queued synthetic prompt starts fresh work. Steers and restart notices continue the current assignment.
+            commit:
+              item.type === "synthetic" && item.delivery === "queue"
+                ? (seq) =>
+                    db
+                      .update(SessionTable)
+                      .set({ claim_started_seq: seq, time_updated: sql`${SessionTable.time_updated}` })
+                      .where(and(eq(SessionTable.id, sessionID), isNotNull(SessionTable.time_suspended)))
+                      .run()
+                      .pipe(Effect.orDie, Effect.asVoid)
+                : undefined,
+          },
+        )
         .pipe(
           Effect.catchDefect((defect) =>
             defect instanceof LifecycleConflict

@@ -268,6 +268,9 @@ describe("SubagentTool", () => {
           const marker = yield* Deferred.await(admitted)
           yield* jobs.pendingBackground.pipe(Effect.repeat({ until: (pending) => pending.length === 0 }))
           yield* sessions.wait(parent.id)
+          const childID = outputSessionID(result.metadata)
+          const source = (yield* sessions.context(childID)).find((message) => message.type === "assistant")
+          expect(source).toBeDefined()
           const messages = (yield* sessions.context(parent.id)).filter((message) => message.type === "synthetic")
           expect(messages).toEqual([
             expect.objectContaining({
@@ -276,9 +279,16 @@ describe("SubagentTool", () => {
               text: `<background-result kind="subagent" sessionID="${outputSessionID(result.metadata)}" state="completed" description="background review">\n${childText}\n</background-result>`,
               metadata: {
                 source: "subagent",
-                childID: outputSessionID(result.metadata),
+                childID,
                 agent: "reviewer",
                 state: "completed",
+                report: {
+                  availability: "full",
+                  messageID: source?.id,
+                  route: { agent: "reviewer", model: { providerID: "test", id: "child" } },
+                  validity: "unknown",
+                  verification: "unverified",
+                },
               },
             }),
           ])
