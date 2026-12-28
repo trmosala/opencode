@@ -1,6 +1,6 @@
 import type { JobInfo, SessionInfo, SessionMessageInfo } from "@opencode/client/promise"
 import { Option, Schema } from "effect"
-import { createMemo, mapArray } from "solid-js"
+import { createEffect, createMemo, mapArray, untrack } from "solid-js"
 
 const route = Schema.optionalKey(
   Schema.Struct({
@@ -57,6 +57,7 @@ export type SwarmMember = {
   readonly jobs: readonly string[]
   // The latest report the child sent back to this session. A failed or cancelled report may hold partial output.
   readonly report: SwarmReport | undefined
+  readonly reportUnloaded: boolean
 }
 
 const decodeReport = Schema.decodeUnknownOption(
@@ -86,6 +87,7 @@ export function swarmMembers(input: {
   sessions: readonly SessionInfo[]
   status: (id: string) => "idle" | "running"
   reports: ReadonlyMap<string, SwarmReport>
+  more?: boolean
   jobs: readonly JobInfo[]
 }): SwarmMember[] {
   const parents = new Map(input.sessions.map((info) => [info.id, info.parentID]))
@@ -107,16 +109,19 @@ export function swarmMembers(input: {
         return owner === info.id || descends(parents, owner, info.id) ? [job.id] : []
       })
 
+      const status = input.status(info.id) === "running" || jobs.length > 0 ? "running" : (info.outcome ?? "idle")
+      const report = input.reports.get(info.id)
+
       return {
         sessionID: info.id,
         title: info.title,
         agent: info.agent,
         model: info.model,
-        // Like the activity capsule, a child runs while its session runs or its tree still runs a job.
-        status: input.status(info.id) === "running" || jobs.length > 0 ? "running" : (info.outcome ?? "idle"),
+        status,
         created: info.time.created,
         jobs,
-        report: input.reports.get(info.id),
+        report,
+        reportUnloaded: !!input.more && !report && status !== "running" && status !== "idle",
       }
     })
 }
@@ -135,8 +140,42 @@ export function createSwarm(input: {
   sessions: () => readonly SessionInfo[]
   status: (id: string) => "idle" | "running"
   messages: (id: string) => SessionMessageInfo[]
+  more: (id: string) => boolean
+  revertMessageID: () => string | undefined
+  sync: (id: string) => Promise<void>
   jobs: () => readonly JobInfo[]
 }) {
+  // Reload fetches only direct children. Follow active jobs up the tree, fetching just missing metadata.
+  createEffect(() => {
+    const root = input.sessionID()
+
+    if (!root) return
+
+    const running = input.jobs().filter((job) => job.status === "running")
+
+    if (!running.length) return
+
+    const parents = new Map(input.sessions().map((info) => [info.id, info.parentID]))
+    const seen = new Set([root])
+
+    for (const job of running) {
+      let id: string | undefined = job.kind === "subagent" ? job.childSessionID : job.sessionID
+
+      while (id && !seen.has(id)) {
+        seen.add(id)
+
+        if (!parents.has(id)) {
+          const missing = id
+
+          void untrack(() => input.sync(missing)).catch(() => undefined)
+          break
+        }
+
+        id = parents.get(id)
+      }
+    }
+  })
+
   // A message is read again only when it changes, so a history page that lands costs that page.
   const facts = mapArray(
     () => {
@@ -144,18 +183,25 @@ export function createSwarm(input: {
 
       return id ? input.messages(id) : []
     },
-    (message) => createMemo(() => readReport(message)),
+    (message) =>
+      createMemo(() => {
+        const fact = readReport(message)
+
+        return fact && { ...fact, id: message.id }
+      }),
   )
 
-  const reports = createMemo(() =>
-    facts().reduce((map, read) => {
+  const reports = createMemo(() => {
+    const boundary = input.sessionID() && input.revertMessageID()
+
+    return facts().reduce((map, read) => {
       const fact = read()
 
-      if (fact) map.set(fact.childID, fact.report)
+      if (fact && (!boundary || fact.id < boundary)) map.set(fact.childID, fact.report)
 
       return map
-    }, new Map<string, SwarmReport>()),
-  )
+    }, new Map<string, SwarmReport>())
+  })
 
   return createMemo(() => {
     const id = input.sessionID()
@@ -167,6 +213,7 @@ export function createSwarm(input: {
       sessions: input.sessions(),
       status: input.status,
       reports: reports(),
+      more: input.more(id),
       jobs: input.jobs(),
     })
   })
@@ -188,7 +235,7 @@ function descends(parents: ReadonlyMap<string, string | undefined>, sessionID: s
 // The report text inside its `<background-result>` wrapper.
 function reportBody(text: string) {
   return text
-    .replace(/^\s*<background-result\b[^>]*>\n?/, "")
+    .replace(/^\s*<background-result\b[^\r\n]*>\r?\n/, "")
     .replace(/\n?<\/background-result>\s*$/, "")
     .trim()
 }

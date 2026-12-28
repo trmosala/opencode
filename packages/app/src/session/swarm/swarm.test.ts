@@ -17,7 +17,7 @@ const session = (input: { id: string; parentID?: string; created: number; outcom
 const job = (id: string, sessionID: string) =>
   ({ id, kind: "shell", sessionID, status: "running", time: { started: 0 } }) as JobInfo
 
-const report = (childID: string, state: string, body: string): SessionMessageInfo => ({
+const report = (childID: string, state: string, body: string): Extract<SessionMessageInfo, { type: "synthetic" }> => ({
   id: `msg_${childID}`,
   type: "synthetic",
   text: `<background-result kind="subagent" sessionID="${childID}" state="${state}">\n${body}\n</background-result>`,
@@ -42,6 +42,9 @@ describe("swarm", () => {
         ],
         status: () => "idle",
         jobs: () => [],
+        more: () => false,
+        revertMessageID: () => undefined,
+        sync: async () => {},
         messages: (id) => {
           reads.push(id)
 
@@ -66,6 +69,115 @@ describe("swarm", () => {
       expect(members()[0]?.report).toBeUndefined()
       dispose()
     })
+  })
+
+  test("distinguishes unloaded history from a confirmed missing report", () => {
+    createRoot((dispose) => {
+      const [state, set] = createStore<{ more: boolean; messages: SessionMessageInfo[] }>({ more: true, messages: [] })
+
+      const members = createSwarm({
+        sessionID: () => "root",
+        sessions: () => [session({ id: "a", parentID: "root", created: 1, outcome: "failed" })],
+        status: () => "idle",
+        jobs: () => [],
+        messages: () => state.messages,
+        more: () => state.more,
+        revertMessageID: () => undefined,
+        sync: async () => {},
+      })
+
+      expect(members()[0]?.reportUnloaded).toBe(true)
+      set("messages", [
+        {
+          ...report("a", "error", "Stopped"),
+          metadata: {
+            source: "subagent",
+            childID: "a",
+            state: "error",
+            report: {
+              availability: "none",
+              validity: "unknown",
+              verification: "unverified",
+            },
+          },
+        },
+      ])
+      expect(members()[0]?.reportUnloaded).toBe(false)
+      expect(members()[0]?.report?.evidence?.availability).toBe("none")
+      set({ more: false, messages: [] })
+      expect(members()[0]?.reportUnloaded).toBe(false)
+      dispose()
+    })
+  })
+
+  test("restores missing ancestors of running shells after reload and targets only their owner", () => {
+    const [sessions, set] = createStore([
+      session({ id: "a", parentID: "root", created: 1, outcome: "succeeded" }),
+      session({ id: "b", parentID: "root", created: 2 }),
+    ])
+
+    const loads: string[] = []
+
+    const view = createRoot((dispose) => ({
+      dispose,
+      members: createSwarm({
+        sessionID: () => "root",
+        sessions: () => sessions,
+        status: () => "idle",
+        jobs: () => [job("one", "leaf"), job("two", "leaf"), { ...job("old", "old"), status: "completed" }],
+        messages: () => [],
+        more: () => false,
+        revertMessageID: () => undefined,
+        sync: async (id) => {
+          loads.push(id)
+          set(sessions.length, session({ id, parentID: id === "leaf" ? "grand" : "a", created: 3 }))
+        },
+      }),
+    }))
+
+    try {
+      expect(view.members().map((member) => [member.status, member.jobs])).toEqual([
+        ["running", ["one", "two"]],
+        ["idle", []],
+      ])
+      expect(loads).toEqual(["leaf", "grand"])
+    } finally {
+      view.dispose()
+    }
+  })
+
+  test("reads the latest report before the rewind boundary and restores it on redo", () => {
+    createRoot((dispose) => {
+      const [state, set] = createStore<{ boundary?: string }>({ boundary: "msg_b" })
+
+      const members = createSwarm({
+        sessionID: () => "root",
+        sessions: () => [session({ id: "a", parentID: "root", created: 1 })],
+        status: () => "idle",
+        jobs: () => [],
+        messages: () => [report("a", "completed", "visible"), { ...report("a", "error", "undone"), id: "msg_c" }],
+        more: () => false,
+        revertMessageID: () => state.boundary,
+        sync: async () => {},
+      })
+
+      expect(members()[0]?.report?.text).toBe("visible")
+      set("boundary", undefined)
+      expect(members()[0]?.report?.text).toBe("undone")
+      dispose()
+    })
+  })
+
+  test("keeps only the report body when the description contains angle brackets", () => {
+    const message = report("a", "completed", "Result > 0")
+    expect(
+      readReport({
+        ...message,
+        text: `<background-result kind="subagent" sessionID="a" state="completed" description="Review Promise<T> handling">
+Result > 0
+</background-result>`,
+      })?.report.text,
+    ).toBe("Result > 0")
   })
 
   test("lists direct children in creation order, running while a descendant job runs", () => {

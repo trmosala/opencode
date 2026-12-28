@@ -878,6 +878,7 @@ export const dict = {
   "session.swarm.report.partial": "Partial output, not verified",
   "session.swarm.report.full": "Full report, not verified",
   "session.swarm.report.none": "No report",
+  "session.swarm.report.unloaded": "Report not loaded. Check older messages in this session.",
   "session.swarm.report.source": "Source message: {{id}}",
   "session.swarm.configured": "Configured: {{model}}",
   "session.swarm.report.route": "Report by {{agent}} · {{model}}",

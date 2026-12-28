@@ -610,6 +610,9 @@ export function ActiveSessionComposerRegion(props: {
     sessions: data.session.list,
     status: data.session.status,
     messages: data.session.message.list,
+    more: data.session.message.more,
+    revertMessageID: props.session.data.revertMessageID,
+    sync: data.session.sync,
     jobs: props.model.region.state.background.jobs,
   })
 

@@ -228,6 +228,12 @@ export function SessionSwarmPill(props: {
                               </p>
                             )}
                           </Show>
+                          <Show when={member().reportUnloaded}>
+                            <div data-slot="session-swarm-meta">{language.t("session.swarm.report.unloaded")}</div>
+                          </Show>
+                          <Show when={member().report?.evidence?.availability === "none" && !member().report?.text}>
+                            <div data-slot="session-swarm-meta">{language.t("session.swarm.report.none")}</div>
+                          </Show>
                           <Show when={member().report?.text ? member().report : undefined}>
                             {(report) => (
                               <details data-slot="session-swarm-report" data-state={report().state}>
