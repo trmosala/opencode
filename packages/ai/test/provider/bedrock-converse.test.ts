@@ -415,6 +415,46 @@ describe("Bedrock Converse route", () => {
     }),
   )
 
+  it.effect("keeps the report but drops its rewritten-history reasoning when native tools resume", () =>
+    Effect.gen(function* () {
+      const messages = [
+        Message.user("Check the weather"),
+        Message.assistant([ToolCallPart.make({ id: "tool_1", name: "lookup", input: { query: "weather" } })]),
+        Message.tool({ id: "tool_1", name: "lookup", result: { forecast: "sunny" } }),
+        Message.user("Report findings"),
+      ]
+      const report = yield* generateResponse({ ...baseRequest, messages, toolChoice: { type: "none" } }).pipe(
+        Effect.provide(
+          fixedBytes(
+            eventStreamBody(
+              ["messageStart", { role: "assistant" }],
+              ["contentBlockDelta", { contentBlockIndex: 0, delta: { reasoningContent: { text: "Checking" } } }],
+              ["contentBlockDelta", { contentBlockIndex: 0, delta: { reasoningContent: { signature: "report_sig" } } }],
+              ["contentBlockStop", { contentBlockIndex: 0 }],
+              ["contentBlockDelta", { contentBlockIndex: 1, delta: { text: "Sunny today" } }],
+              ["contentBlockStop", { contentBlockIndex: 1 }],
+              ["messageStop", { stopReason: "end_turn" }],
+            ),
+          ),
+        ),
+      )
+      expect(report.reasoning).toBe("Checking")
+      const resumed = yield* compileRequest({
+        ...baseRequest,
+        messages: [...messages, report.message, Message.user("Check tomorrow")],
+        tools: [ToolDefinition.make({ name: "lookup", description: "Lookup data", inputSchema: { type: "object" } })],
+      })
+      expect(resumed.body.messages).toContainEqual({ role: "assistant", content: [{ text: "Sunny today" }] })
+      expect(resumed.body.messages[2]).toEqual({
+        role: "user",
+        content: [
+          { toolResult: { toolUseId: "tool_1", content: [{ json: { forecast: "sunny" } }], status: "success" } },
+          { text: "Report findings" },
+        ],
+      })
+    }),
+  )
+
   it.effect("lowers assistant tool-call + tool-result message history", () =>
     Effect.gen(function* () {
       const prepared = yield* compileRequest(
