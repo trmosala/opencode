@@ -110,6 +110,7 @@ type TimelineServerInput = Partial<
     MockServerConfig,
     | "inbox"
     | "configEntries"
+    | "flags"
     | "forms"
     | "permissions"
     | "sessionPermissions"
@@ -359,6 +360,39 @@ export function inboxEnqueued(data: Extract<OpenCodeEvent, { type: "session.inbo
 
 export function inboxDelivered(data: Extract<OpenCodeEvent, { type: "session.inbox.delivered" }>["data"]) {
   return makeEvent("session.inbox.delivered", data)
+}
+
+export function subagentReport(
+  childID: string,
+  inboxID: string,
+  state: "completed" | "error" | "cancelled",
+  text: string,
+  report?: {
+    availability: "full" | "partial" | "none"
+    messageID?: string
+    validity: "unknown" | "incomplete"
+    verification: "unverified"
+    route?: { agent: string; model: { id: string; providerID: string; variant?: string } }
+  },
+) {
+  const metadata = { source: "subagent", childID, agent: "explore", state }
+
+  return [
+    inboxEnqueued({
+      sessionID,
+      inboxID,
+      item: {
+        type: "synthetic",
+        payload: {
+          text: `<background-result kind="subagent" sessionID="${childID}" state="${state}">\n${text}\n</background-result>`,
+          description: text,
+          metadata: report ? { ...metadata, report } : metadata,
+        },
+        delivery: "steer",
+      },
+    }),
+    inboxDelivered({ sessionID, inboxID }),
+  ]
 }
 
 export function compactionStarted(data: Extract<OpenCodeEvent, { type: "session.compaction.started" }>["data"]) {
@@ -646,9 +680,7 @@ export function userMessage(
       const file: NonNullable<SessionMessageUser["files"]>[number] = {
         data: part.url.match(/^data:[^,]*;base64,(.*)$/)?.[1] ?? "",
         mime: part.mime,
-        source: part.url.startsWith("data:")
-          ? { type: "inline" }
-          : { type: "uri", uri: part.source?.path ?? part.url },
+        source: part.url.startsWith("data:") ? { type: "inline" } : { type: "uri", uri: part.source?.path ?? part.url },
       }
 
       if (part.filename) file.name = part.filename
@@ -662,8 +694,7 @@ export function userMessage(
 
       const agent: NonNullable<SessionMessageUser["agents"]>[number] = { name: part.name }
 
-      if (part.source)
-        agent.mention = { text: part.source.value, start: part.source.start, end: part.source.end }
+      if (part.source) agent.mention = { text: part.source.value, start: part.source.start, end: part.source.end }
 
       return [agent]
     }),
@@ -1078,7 +1109,9 @@ function makeEvent<Type extends OpenCodeEvent["type"]>(
   return Schema.decodeUnknownSync(definition)(input) as OpenCodeEvent
 }
 
-const decodeJsonRecord = Schema.decodeUnknownSync(Schema.fromJsonString(Schema.Record(Schema.String, Schema.MutableJson)))
+const decodeJsonRecord = Schema.decodeUnknownSync(
+  Schema.fromJsonString(Schema.Record(Schema.String, Schema.MutableJson)),
+)
 
 function jsonRecord(value: JsonRecord | undefined): Record<string, JsonValue> {
   if (!value) return {}
