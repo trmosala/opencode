@@ -77,7 +77,7 @@ export function readReport(message: SessionMessageInfo) {
   if (!meta) return
 
   const detail = meta.report === undefined ? undefined : Option.getOrUndefined(decodeEvidence(meta.report))
-  const report = { state: meta.state, text: reportBody(message.text) }
+  const report = { state: meta.state, text: reportBody(message.text, message.description) }
 
   return { childID: meta.childID, report: detail ? { ...report, evidence: detail } : report }
 }
@@ -233,9 +233,15 @@ function descends(parents: ReadonlyMap<string, string | undefined>, sessionID: s
 }
 
 // The report text inside its `<background-result>` wrapper.
-function reportBody(text: string) {
-  return text
-    .replace(/^\s*<background-result\b[^\r\n]*>\r?\n/, "")
-    .replace(/\n?<\/background-result>\s*$/, "")
-    .trim()
+function reportBody(text: string, description?: string) {
+  // Core appends the description verbatim, so even a line ending in > can be part of the attribute.
+  const prefix = text.match(/^\s*<background-result\b[^>\r\n]*? description="/)?.[0]
+  const opening = prefix && description !== undefined ? `${prefix}${description}">` : undefined
+
+  const body =
+    opening && text.startsWith(opening)
+      ? text.slice(opening.length)
+      : text.replace(/^\s*<background-result\b[^\r\n]*>\r?\n/, "")
+
+  return body.replace(/\n?<\/background-result>\s*$/, "").trim()
 }

@@ -180,6 +180,19 @@ Result > 0
     ).toBe("Result > 0")
   })
 
+  test("strips the full multiline description even when its first line ends in an angle bracket", () => {
+    const description = "Review Promise<T>\nhandling"
+    const body = "Result > 0\nNext line"
+    const message = report("a", "completed", body)
+    expect(
+      readReport({
+        ...message,
+        description,
+        text: message.text.replace('state="completed"', `state="completed" description="${description}"`),
+      })?.report.text,
+    ).toBe(body)
+  })
+
   test("lists direct children in creation order, running while a descendant job runs", () => {
     const members = swarmMembers({
       sessionID: "root",
