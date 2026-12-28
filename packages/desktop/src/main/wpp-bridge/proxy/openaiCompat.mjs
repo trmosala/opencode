@@ -36,7 +36,7 @@ import { collectImageInputs } from "./imageInputs.mjs"
 import { buildContextMetrics, buildResponseMetrics } from "./contextMetrics.mjs"
 import { estimateTokens } from "./tokenEstimate.mjs"
 import { resolveUsage } from "./usage.mjs"
-import { DEFAULT_MODEL_ID, MODEL_IDS, resolveRequestModelProfile } from "./modelProfiles.mjs"
+import { canonicalModelId, DEFAULT_MODEL_ID, MODEL_IDS, resolveRequestModelProfile } from "./modelProfiles.mjs"
 // Must stay above O1_CODE_CONTEXT_LIMIT's usable window in chars plus serialization overhead (providerConfig.mjs).
 const DEFAULT_MAX_PROMPT_CHARS = 850000
 const STREAM_KEEP_ALIVE_MS = 10000
@@ -74,23 +74,21 @@ function promptTooLargeMessage(prompt) {
   )
 }
 
-// OpenCode tags every model call with its session id (packages/opencode/src/session/llm/request.ts):
-// `x-session-affinity` + `X-Session-Id` for plain providers, `x-opencode-session` for opencode ones.
-// Node lowercases header names. First present wins; "" when none (no pinning, agent affinity only).
+// V2's model-request.ts shares cache affinity across children and forks. Only the actual
+// session owns the WPP tab, transcript mirror and turn lock. Retain the legacy aliases for V1.
 function sessionIdFromHeaders(headers = {}) {
-  for (const name of ["x-session-affinity", "x-opencode-session", "x-session-id"]) {
+  for (const name of ["x-opencode-session-id", "x-session-affinity", "x-opencode-session", "x-session-id"]) {
     const value = headers[name]
     if (typeof value === "string" && value.trim()) return value.trim()
   }
   return ""
 }
 
-// A sub-agent (child) session carries x-parent-session-id (OpenCode sets it from session.parentID,
-// see request.ts); a top-level interactive session never does. Sub-agents are throw-away, so the
-// pool reaps their pinned tabs on a shorter TTL.
+// Children use a shorter idle TTL. V2 sends both names, older clients only the second.
 function hasParentSession(headers = {}) {
-  const value = headers["x-parent-session-id"]
-  return typeof value === "string" && value.trim().length > 0
+  return [headers["x-opencode-parent-session-id"], headers["x-parent-session-id"]].some(
+    (value) => typeof value === "string" && value.trim().length > 0,
+  )
 }
 
 // Image attachments come only from the latest user turn (see handleChatCompletions).
@@ -118,20 +116,55 @@ export function listModels() {
   }
 }
 
-export async function handleChatCompletions(request, response, body, { bridge = extensionBridge, signal } = {}) {
+// On the final step Core keeps the tool definitions for prefix caching but forbids calling them.
+// WPP has no tool_choice field, so constrain the envelope before computing thread continuity.
+function constrainTools(body) {
+  const choice = body.tool_choice
+  if (choice === "none") return { ...body, tools: [] }
+  if (!requiresCall(body)) return body
+  const tools = Array.isArray(body.tools) ? body.tools : []
+  const name = choice.function?.name
+  const allowed = choice === "required" ? tools : tools.filter((tool) => name && (tool.function || tool).name === name)
+  if (!allowed.length) {
+    const error = new Error("No declared tool matches the required tool choice.")
+    error.statusCode = 400
+    error.type = "invalid_request_error"
+    throw error
+  }
+  return {
+    ...body,
+    tools: allowed,
+    messages: [...body.messages, { role: "system", content: "This response must call a listed tool." }],
+  }
+}
+
+export async function handleChatCompletions(request, response, input, { bridge = extensionBridge, signal } = {}) {
   const id = `chatcmpl_${crypto.randomUUID().replace(/-/g, "")}`
   const created = Math.floor(Date.now() / 1000)
-  const model = body.model || DEFAULT_MODEL_ID
-  const profile = resolveRequestModelProfile(body)
+  const model = input.model || DEFAULT_MODEL_ID
+  // A recorded session selection must match its runtime route. Only standalone diagnostic
+  // requests may override the route or rely on the legacy unknown-model fallback.
+  const session = hasParentSession(request.headers) || request.headers?.["x-opencode-session-id"]
+  const selected = canonicalModelId(input.model)
+  const override = canonicalModelId(input.o1_code_model)
+
+  if (session && (!MODEL_IDS.includes(selected) || (override && override !== selected))) {
+    const error = new Error(`Unknown or conflicting session model: ${input.model}`)
+    error.statusCode = 400
+    error.type = "invalid_model"
+    throw error
+  }
+
+  const profile = resolveRequestModelProfile(session ? { ...input, o1_code_model: undefined } : input)
   const startedAt = new Date().toISOString()
-  const target = body.o1_code_target || "coding-agent"
+  const target = input.o1_code_target || "coding-agent"
 
   response.setHeader("x-o1-code-proxy-run-id", id)
 
-  if (isTitleGenerationRequest(body)) {
-    const prompt = serializeChatCompletionRequest(body, { purpose: "title" })
+  if (isTitleGenerationRequest(input)) {
+    const prompt = serializeChatCompletionRequest(input, { purpose: "title" })
     const message = {
-      content: generateLocalTitle(body),
+      content: generateLocalTitle(input),
       tool_calls: undefined,
       finish_reason: "stop",
     }
@@ -140,7 +173,7 @@ export async function handleChatCompletions(request, response, body, { bridge = 
       completionText: message.content,
     }).usage
 
-    if (body.stream) {
+    if (input.stream) {
       await writeChatCompletionStream(response, {
         id,
         model,
@@ -149,7 +182,7 @@ export async function handleChatCompletions(request, response, body, { bridge = 
         tool_calls: undefined,
         finishReason: "stop",
         usage,
-        includeUsage: shouldIncludeStreamUsage(body),
+        includeUsage: shouldIncludeStreamUsage(input),
       })
       return
     }
@@ -169,8 +202,9 @@ export async function handleChatCompletions(request, response, body, { bridge = 
     return
   }
 
-  const isCompaction = isCompactionRequest(body)
-  const isSummary = !isCompaction && isSummaryRequest(body)
+  const isCompaction = isCompactionRequest(input)
+  const isSummary = !isCompaction && isSummaryRequest(input)
+  const body = isCompaction || isSummary ? input : constrainTools(input)
   const hasTools = !isCompaction && !isSummary && Array.isArray(body.tools) && body.tools.length > 0
   const serializableMessages = serializableMessagesForRequest(body)
 
@@ -322,16 +356,41 @@ export async function handleChatCompletions(request, response, body, { bridge = 
         retainedContextTokens: retainedContext?.totalTokens,
         continued: finalTurnContinued,
       })
+    // Count each worker window once, even when the same capture is mirrored on response and extension.
+    const attempts = {
+      bridgeRuns: 0,
+      // Sum only observed counts. Without any observation, even zero would be a guess.
+      witnessedRequests: null,
+      unwitnessedRuns: 0,
+    }
+    let retryCount = 0
+    let toolRecoveryCount = 0
+    let completionRecoveryCount = 0
+    const attemptSummary = () => ({
+      ...attempts,
+      preSubmitRetries: retryCount,
+      toolRecoveries: toolRecoveryCount,
+      completionRecoveries: completionRecoveryCount,
+    })
+    const recordCapture = (capture, preSubmit = false) => {
+      const count = capture?.cdpRequestCount
+      if (Number.isSafeInteger(count) && count >= 0)
+        attempts.witnessedRequests = (attempts.witnessedRequests ?? 0) + count
+      else if (!preSubmit) attempts.unwitnessedRuns++
+    }
     const runBridgeTurn = async (runPrompt, runContinueThread) => {
       // A fresh replay replaces the physical thread, including any intermediate recovery context.
       if (!runContinueThread) retainedContext = undefined
       const attempt = { streamed: false }
+      attempts.bridgeRuns++
       try {
         const run = bridge.run(runPrompt, bridgeOptionsFor(runContinueThread, attempt))
         const result = await (body.stream ? waitForBridgeWithKeepAlive(run, response) : run)
+        recordCapture(result.response?.capture ?? result.extension?.capture)
         finalTurnContinued = runContinueThread
         return result
       } catch (error) {
+        recordCapture(error?.capture ?? error?.diagnostics?.capture, FRESH_REPLAY_RETRY_TYPES.has(error?.type))
         if (error && typeof error === "object" && error.attemptStreamed === undefined) {
           error.attemptStreamed = attempt.streamed
         }
@@ -349,41 +408,45 @@ export async function handleChatCompletions(request, response, body, { bridge = 
       error.code = "context_length_exceeded"
       throw error
     }
-    let retryCount = 0
-    let toolRecoveryCount = 0
-    let completionRecoveryCount = 0
     let o1CodeRun
-    const recoverMissingRequiredToolCall = async (run) => {
-      if (!shouldRecoverMissingRequiredToolCall(body, run, { isCompaction })) return run
-      if (toolRecoveryCount > 0) throw requiredToolNotCalledError()
-      if (continuity) resetThread(sessionKey)
-      toolRecoveryCount = 1
-      // Preserve any already-emitted safe sentence, but never feed the compact recovery response
-      // through a StreamGate whose cumulative cursor belongs to the discarded WPP answer.
-      streamProgressEnabled = false
-      // The recovery answer has its own reasoning; finalize appends it after what already streamed.
-      retryReasoningPending = streamedReasoning.length > 0
-      prompt = freshRetryPrompt(true)
-      context = buildContextMetrics(body, { prompt, serializableMessages, images })
-      const recovered = await runBridgeTurn(prompt, false)
-      if (!shouldRecoverMissingRequiredToolCall(body, recovered, { isCompaction })) return recovered
-      throw requiredToolNotCalledError()
+    const validationFailure = (run) => {
+      if (purpose === "chat" && (body.tool_choice === "none" || requiresCall(body))) {
+        const calls = bridgeMessage(run).tool_calls
+        if (calls?.some((call) => !body.tools.some((tool) => (tool.function || tool).name === call.function.name))) {
+          const error = new Error("The WPP agent returned a tool call prohibited by the request.")
+          error.statusCode = 502
+          error.type = "o1_code_tool_choice_violation"
+          throw error
+        }
+        if (calls?.length || body.tool_choice === "none") return
+      }
+      if (shouldRecoverMissingRequiredToolCall(body, run, { isCompaction })) return requiredToolNotCalledError
+      if (shouldRecoverIncompleteTask(body, run, { isCompaction })) return taskIncompleteError
     }
-    const recoverIncompleteTask = async (run) => {
-      if (!shouldRecoverIncompleteTask(body, run, { isCompaction })) return run
-      if (completionRecoveryCount > 0) throw taskIncompleteError()
-      completionRecoveryCount = 1
+    const validateBridgeRun = async (run) => {
+      const failure = validationFailure(run)
+      if (!failure) return run
+      // Both checks share one repair, including when a pre-submit failure forced a fresh replay.
+      if (toolRecoveryCount || completionRecoveryCount) throw failure()
+      const tool = failure === requiredToolNotCalledError
+      const resume = !tool && continuity
+      if (tool) {
+        toolRecoveryCount = 1
+        if (continuity) resetThread(sessionKey)
+      } else {
+        completionRecoveryCount = 1
+        if (resume) retainedContext = resolveRunUsage(run).context
+      }
+      // The discarded answer owns the stream cursor. Finalize the repair separately.
       streamProgressEnabled = false
       retryReasoningPending = streamedReasoning.length > 0
-      // The continuation retains this response, but the session mirror is still uncommitted.
-      if (continuity) retainedContext = resolveRunUsage(run).context
-      prompt = continuity ? serializeIncompleteTaskContinuationRequest(body, { purpose }) : freshRetryPrompt()
+      prompt = resume ? serializeIncompleteTaskContinuationRequest(body, { purpose }) : freshRetryPrompt(tool)
       context = buildContextMetrics(body, { prompt, serializableMessages, images })
-      const recovered = await runBridgeTurn(prompt, continuity)
-      if (!shouldRecoverIncompleteTask(body, recovered, { isCompaction })) return recovered
-      throw taskIncompleteError()
+      const recovered = await runBridgeTurn(prompt, resume)
+      const invalid = validationFailure(recovered)
+      if (invalid) throw invalid()
+      return recovered
     }
-    const validateBridgeRun = async (run) => recoverIncompleteTask(await recoverMissingRequiredToolCall(run))
 
     if (body.stream) {
       openChatCompletionStream(response, { id, model, created })
@@ -434,6 +497,7 @@ export async function handleChatCompletions(request, response, body, { bridge = 
               diagnostics: agentChatTimeoutDiagnostics(failure),
               retryCount,
             },
+            attempts: attemptSummary(),
             worker: failure.worker,
             bridgeResult: failure.bridgeResult ? redact(failure.bridgeResult) : undefined,
           }).catch(() => null)
@@ -485,6 +549,7 @@ export async function handleChatCompletions(request, response, body, { bridge = 
               diagnostics: agentChatTimeoutDiagnostics(failure),
               retryCount,
             },
+            attempts: attemptSummary(),
             worker: failure.worker,
             bridgeResult: failure.bridgeResult ? redact(failure.bridgeResult) : undefined,
           })
@@ -493,6 +558,19 @@ export async function handleChatCompletions(request, response, body, { bridge = 
             response.setHeader("x-o1-code-proxy-log", logPath)
           }
 
+          if (
+            failure.type === "o1_code_required_tool_not_called" ||
+            failure.type === "o1_code_tool_choice_violation" ||
+            failure.type === "o1_code_task_incomplete" ||
+            failure.type === "o1_code_capture_failure" ||
+            failure.type === "o1_code_submission_unverified" ||
+            failure.type === "o1_code_incomplete_tool_call" ||
+            failure.type === "o1_code_extension_timeout" ||
+            failure.type === "o1_code_wrong_agent" ||
+            failure.type === "o1_code_wrong_project" ||
+            FRESH_REPLAY_RETRY_TYPES.has(failure.type)
+          )
+            response.setHeader("x-should-retry", "false")
           writeJson(response, failure.statusCode || 500, {
             error: {
               message: failure.message,
@@ -511,7 +589,6 @@ export async function handleChatCompletions(request, response, body, { bridge = 
     }
     const finalText = o1CodeRun.response.finalText
     const finalThinking = o1CodeRun.response.finalThinking || ""
-    const toolCallParts = o1CodeRun.response.toolCallParts
     // Compaction summaries must be returned as clean content (no tool_calls) so OpenCode
     // renders them as an invisible summary instead of a visible assistant/tool-calling turn.
     const rawNormalized = isCompaction
@@ -520,7 +597,7 @@ export async function handleChatCompletions(request, response, body, { bridge = 
           tool_calls: undefined,
           finish_reason: "stop",
         }
-      : stripTaskCompleteMarker(chooseAssistantResponse(finalText, toolCallParts, alternateAssistantTexts(o1CodeRun)))
+      : stripTaskCompleteMarker(bridgeMessage(o1CodeRun))
     const normalized = isCompaction ? rawNormalized : extractReasoningFromMessage(rawNormalized, finalThinking)
     if (!isCompaction) {
       normalizeToolCallArguments(normalized.tool_calls, body.tools)
@@ -551,6 +628,7 @@ export async function handleChatCompletions(request, response, body, { bridge = 
       id,
       startedAt,
       finishedAt: new Date().toISOString(),
+      attempts: attemptSummary(),
       worker: o1CodeRun.worker || null,
       request: redact(body),
       prompt,
@@ -667,10 +745,16 @@ export function shouldRetryFreshReplay(error, { streamSession, isCompaction }) {
   return !(streamSession && streamSession.hasStreamed())
 }
 
-const EXPLICIT_TOOL_USE_PATTERNS = [
-  /\b(?:use|using|with|via)\b[\s\S]{0,80}\b(?:available\s+)?(?:(?:local|repository|workspace|provided)\s+)?tools?\b/i,
-  /\b(?:keep\s+working|continue|work)\b[\s\S]{0,80}\bacross\b[\s\S]{0,40}\btool calls?\b/i,
-]
+// Match a directive and its object together. A later mention of tools can be a prohibition
+// ("using the findings, no more tools") or refer to output already in the conversation.
+const TOOL_DIRECTIVE =
+  /(?:^\s*[-*+]?|:|\b(?:and|please|must|should|always|first|now|also)|\b(?:can|could|would|will)\s+you|\b(?:you\s+need|(?:want|need|ask)\s+you)\s+to)\s*(?:use|call|invoke|run)\s+|\b(?:with|via|using)\s+/gi
+const TOOL_OBJECT =
+  /^(?:(?:the|a|an|your|any|our|all|only|available|provided|local|repository|workspace|built-in|appropriate|relevant|necessary|requisite|external|code|search|read|grep|glob|edit|write|shell|web|file|browser|bash|`[\w.-]+`|and)\s+){0,6}tools?\b(?!\s+(?:results?|outputs?|history|logs?|transcripts?|responses?|evidence|calls?\s+(?:already|made|from|above|so far))\b)/i
+// "What you found with tools" and "evidence collected using tools" refer to earlier work.
+const PRIOR_TOOL_WORK = /\b(?:found|gathered|collected|obtained|discovered|verified|observed|done|results? of)\s*$/i
+const MULTI_TOOL_DIRECTIVE =
+  /\b(?:keep\s+working|continue|work)\s+(?:working\s+)?across\s+(?:(?:multiple|several|many)\s+)?tool calls?\b/i
 
 function messageText(content) {
   if (typeof content === "string") return content
@@ -702,13 +786,30 @@ function activeTurnHasToolProgress(body) {
     )
 }
 
+function requiresCall(body) {
+  return body?.tool_choice === "required" || body?.tool_choice?.type === "function"
+}
+
 function explicitlyRequiresToolUse(body) {
-  if (body?.tool_choice === "required" || body?.tool_choice?.type === "function") return true
+  if (body?.tool_choice === "none") return false
+  if (requiresCall(body)) return true
   const messages = Array.isArray(body?.messages) ? body.messages : []
   const latestUserIndex = latestUserMessageIndex(body)
   if (latestUserIndex < 0) return false
-  const text = messageText(messages[latestUserIndex]?.content)
-  return EXPLICIT_TOOL_USE_PATTERNS.some((pattern) => pattern.test(text))
+  const text = messageText(messages[latestUserIndex]?.content).replace(
+    /```[\s\S]*?```|`[^`\n]*`|"[^"\n]*"|“[^”\n]*”|(?:^|\s)'[^'\n]*'|^>.*$/gm,
+    (quote) => (/^`[\w.-]+`$/.test(quote) ? quote : " "),
+  )
+  return text.split(/[.!?;,\n]|\b(?:but|instead|then|and\s+(?=please\b|you must\b))\b/i).some((clause) => {
+    const negative = clause.search(/\b(?:no|not|never|avoid|without|don['’]t|stop|explain|describe|how|why|example)\b/i)
+    const affirmative = negative === -1 ? clause : clause.slice(0, negative)
+    if (MULTI_TOOL_DIRECTIVE.test(affirmative)) return true
+    for (const match of affirmative.matchAll(TOOL_DIRECTIVE)) {
+      if (/^(?:with|via|using)\b/i.test(match[0]) && PRIOR_TOOL_WORK.test(affirmative.slice(0, match.index))) continue
+      if (TOOL_OBJECT.test(affirmative.slice(match.index + match[0].length))) return true
+    }
+    return false
+  })
 }
 
 function alternateAssistantTexts(run) {
@@ -718,18 +819,20 @@ function alternateAssistantTexts(run) {
   return []
 }
 
-// A required first tool-routing step is a protocol invariant, not a prose-classification problem.
-// Recover any terminal no-tool answer once regardless of its wording. Once this active user turn
-// already contains tool progress, a prose-only response is allowed to be the final findings answer.
+function bridgeMessage(run) {
+  const finalText = run?.response?.finalText || run?.finalText || ""
+  const toolCallParts = run?.response?.toolCallParts || run?.toolCallParts || {}
+  return chooseAssistantResponse(finalText, toolCallParts, alternateAssistantTexts(run))
+}
+
+// Prior progress can satisfy a user directive, but a structured choice applies to this request.
 export function shouldRecoverMissingRequiredToolCall(body, run, { isCompaction = false } = {}) {
   if (isCompaction || !Array.isArray(body?.tools) || body.tools.length === 0) return false
   if (!explicitlyRequiresToolUse(body)) return false
 
-  const finalText = run?.response?.finalText || run?.finalText || ""
-  const toolCallParts = run?.response?.toolCallParts || run?.toolCallParts || {}
-  const normalized = chooseAssistantResponse(finalText, toolCallParts, alternateAssistantTexts(run))
+  const normalized = bridgeMessage(run)
   if (normalized?.tool_calls?.length) return false
-  if (!activeTurnHasToolProgress(body)) return true
+  if (requiresCall(body) || !activeTurnHasToolProgress(body)) return true
   if (!commentaryPhaseEnabled(body)) return false
   return hasExplicitIncompleteTaskClaim(normalized?.content, { forwardLooking: true })
 }
@@ -744,9 +847,7 @@ function requiredToolNotCalledError() {
 
 export function shouldRecoverIncompleteTask(body, run, { isCompaction = false } = {}) {
   if (isCompaction || !Array.isArray(body?.tools) || body.tools.length === 0) return false
-  const finalText = run?.response?.finalText || run?.finalText || ""
-  const toolCallParts = run?.response?.toolCallParts || run?.toolCallParts || {}
-  const normalized = chooseAssistantResponse(finalText, toolCallParts, alternateAssistantTexts(run))
+  const normalized = bridgeMessage(run)
   if (normalized?.tool_calls?.length) return false
   const content = normalized?.content || ""
   return (
@@ -838,6 +939,7 @@ const AUTH_RECLASSIFY_SKIP_TYPES = new Set([
   "wpp_auth_required",
   "o1_code_task_incomplete",
   "o1_code_required_tool_not_called",
+  "o1_code_tool_choice_violation",
   "o1_code_image_attachment_desync",
   "o1_code_project_load_timeout",
 ])

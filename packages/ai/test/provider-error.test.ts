@@ -17,6 +17,61 @@ import {
 import { classifyProviderFailure, isContextOverflowMessage, providerErrorMessage } from "../src/provider-error.js"
 
 describe("provider error classification", () => {
+  test.each([
+    "o1_code_required_tool_not_called",
+    "o1_code_tool_choice_violation",
+    "o1_code_task_incomplete",
+    "o1_code_capture_failure",
+    "o1_code_submission_unverified",
+    "o1_code_incomplete_tool_call",
+    "o1_code_extension_timeout",
+  ])("does not replay a terminal bridge failure: %s", (code) => {
+    for (const status of [undefined, 502]) {
+      const rawBody =
+        status === undefined
+          ? `{"error":{"message":"Validation failed","type":"${code}","code":"${code}"}}`
+          : `{"error":{"message":"Validation failed","type":"${code}"}}`
+      const error = new AIError({ reason: classifyProviderFailure({ message: "Validation failed", status, rawBody }) })
+      expect(error.reason._tag).toBe("InvalidProviderOutput")
+      expect(error.code).toBe(code)
+      expect(error.isRetryable).toBe(false)
+    }
+  })
+
+  test.each([
+    "o1_code_wrong_agent",
+    "o1_code_wrong_project",
+    "o1_code_protocol_incompatible",
+    "o1_code_recorder_not_armed",
+    "o1_code_agent_chat_timeout",
+    "o1_code_assistant_popover_timeout",
+    "o1_code_greeting_not_settled",
+    "o1_code_fresh_chat_failed",
+    "o1_code_thread_desync",
+    "o1_code_image_attachment_desync",
+  ])("does not restart a rejected or exhausted bridge setup: %s", (code) => {
+    for (const status of [undefined, 400, 502]) {
+      const rawBody = `{"error":{"message":"Setup failed","type":"${code}"}}`
+      const error = new AIError({ reason: classifyProviderFailure({ message: "Setup failed", status, rawBody }) })
+      expect(error.code).toBe(code)
+      expect(error.isRetryable).toBe(false)
+    }
+  })
+
+  test("recognizes a login requirement inside a successful SSE connection", () => {
+    const reason = classifyProviderFailure({
+      message: "Please sign in",
+      rawBody: '{"error":{"type":"wpp_auth_required","message":"Please sign in"}}',
+    })
+    expect(reason._tag).toBe("Authentication")
+    expect(new AIError({ reason }).isRetryable).toBe(false)
+  })
+
+  test("keeps unrelated failures retryable when the message mentions a bridge code", () => {
+    const reason = classifyProviderFailure({ message: "Upstream failed after o1_code_task_incomplete", status: 502 })
+    expect(new AIError({ reason }).isRetryable).toBe(true)
+  })
+
   test("classifies provider token limit messages as context overflow", () => {
     const messages = [
       "tokens in request more than max tokens allowed",

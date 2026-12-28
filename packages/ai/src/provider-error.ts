@@ -2,6 +2,7 @@ import { Option, Schema, SchemaGetter } from "effect"
 import {
   AuthenticationError,
   ContentPolicyError,
+  InvalidProviderOutputError,
   InvalidRequestError,
   AIError,
   ProviderInternalError,
@@ -89,7 +90,14 @@ const QUOTA_CODES = new Set([
 ])
 // Google reports an invalid API key as HTTP 400 INVALID_ARGUMENT with this `details[].reason`.
 // Z.ai's Responses API reports account and plan rejections mid-stream as `permission_denied`.
-const AUTH_CODES = new Set(["authentication_error", "permission_error", "permission_denied", "api_key_invalid"])
+const AUTH_CODES = new Set([
+  "authentication_error",
+  "permission_error",
+  "permission_denied",
+  "api_key_invalid",
+  "wpp_auth_required",
+  "wpp_project_access_denied",
+])
 const SERVER_CODES = new Set([
   "api_error",
   "internal_error",
@@ -204,6 +212,21 @@ export interface ProviderFailure {
   readonly rateLimit?: HttpRateLimitDetails | undefined
 }
 
+// The desktop bridge owns the one safe fresh replay. Restarting the step here would
+// multiply that budget, including for SSE errors delivered inside HTTP 200.
+const BRIDGE_SETUP_FAILURES = new Set([
+  "o1_code_wrong_agent",
+  "o1_code_wrong_project",
+  "o1_code_agent_chat_timeout",
+  "o1_code_assistant_popover_timeout",
+  "o1_code_greeting_not_settled",
+  "o1_code_fresh_chat_failed",
+  "o1_code_recorder_not_armed",
+  "o1_code_thread_desync",
+  "o1_code_image_attachment_desync",
+  "o1_code_protocol_incompatible",
+])
+
 // Classification records affirmative evidence about a failure. Deterministic
 // failures need positive identification (a 4xx status, quota/auth/policy
 // signals); anything unrecognized stays UnknownProvider, which the session
@@ -220,6 +243,22 @@ export function classifyProviderFailure(input: ProviderFailure): AIError["reason
     ...(GATEWAY_CODE_LABEL.exec(input.message)?.slice(1) ?? []),
     ...awsErrorType(input.http?.headers["x-amzn-errortype"]),
   ].map((code) => code.toLowerCase())
+  if (codes.some((code) => BRIDGE_SETUP_FAILURES.has(code))) return new InvalidRequestError(details)
+  // The bridge has already tried to repair the output or cannot prove that submission failed.
+  // SSE carries these codes inside HTTP 200; neither that nor a JSON 502 should restart the step.
+  if (
+    codes.some(
+      (code) =>
+        code === "o1_code_required_tool_not_called" ||
+        code === "o1_code_tool_choice_violation" ||
+        code === "o1_code_task_incomplete" ||
+        code === "o1_code_capture_failure" ||
+        code === "o1_code_submission_unverified" ||
+        code === "o1_code_incomplete_tool_call" ||
+        code === "o1_code_extension_timeout",
+    )
+  )
+    return new InvalidProviderOutputError(details)
   // Scan the raw payload too so signals missing from the summary message
   // (e.g. overflow phrases nested in a JSON error body) still classify.
   const text = [input.message, body].filter((value) => value.length > 0).join("\n")

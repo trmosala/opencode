@@ -71,8 +71,47 @@ describe("runLogRecord", () => {
       },
       false,
     )
+
     expect(JSON.stringify(out)).not.toContain("private model reasoning")
     expect(JSON.stringify(out)).not.toContain("private normalized reasoning")
+  })
+
+  test.each([
+    { type: undefined, statusCode: undefined, witnessedRequests: 1 },
+    { type: "o1_code_task_incomplete", statusCode: 502, witnessedRequests: 0 },
+    { type: "o1_code_agent_chat_timeout", statusCode: 504, witnessedRequests: null },
+  ])("limits default logs to structured evidence for $type", ({ type, statusCode, witnessedRequests }) => {
+    const attempts = { bridgeRuns: 2, witnessedRequests, unwitnessedRuns: 1 }
+    const privateData = { reason: "private explanation", stack: "private path" }
+    const metrics = { chars: 120, estimatedTokens: 40 }
+
+    const out = runLogRecord(
+      {
+        ...record,
+        prompt: "[omitted by default: private prompt]",
+        context: { prompt: metrics },
+        worker: { title: "private page" },
+        o1Code: { diagnostics: privateData, response: { other: "private answer" } },
+        response: { content: { chars: "private message", estimatedTokens: 1 } },
+        error: type
+          ? { type, statusCode, message: "private detail", diagnostics: privateData, capture: privateData }
+          : undefined,
+        bridgeResult: { error: "private upstream error" },
+        attempts,
+      },
+      false,
+    )
+
+    if (type) expect(out.error).toMatchObject({ type, statusCode })
+    expect(out.context.prompt).toEqual(metrics)
+    expect(out.attempts).toEqual(attempts)
+    expect(JSON.stringify(out)).not.toContain("private")
+  })
+
+  test("does not persist arbitrary error text disguised as a failure code", () => {
+    const out = runLogRecord({ error: { type: "o1_code_private_report_text", statusCode: 502 } }, false)
+
+    expect(out.error).toMatchObject({ type: "unknown", statusCode: 502 })
   })
 
   test("retains payloads only when explicitly enabled", () => {
