@@ -190,6 +190,69 @@ describe("SessionExecution lifecycle", () => {
     }),
   )
 
+  it.effect("isolates queued synthetic assignments while preserving findings across steers", () =>
+    Effect.gen(function* () {
+      const database = yield* Database.Service
+      const bus = yield* Bus.Service
+      const store = yield* SessionStore.Service
+      const inbox = yield* SessionInbox.Service
+      const parent = Session.ID.make("ses_queued_parent")
+      const child = Session.ID.make("ses_queued_child")
+      yield* seedSessions(database, [parent])
+      yield* seedSessions(database, [child], { parent_id: parent })
+      const start = yield* bus.publish(
+        SessionEvent.Execution.Started,
+        { sessionID: child },
+        {
+          commit: (seq) => store.claim(child, seq),
+        },
+      )
+      const promote = (text: string, delivery: SessionInbox.Delivery) =>
+        inbox
+          .admit({
+            id: SessionMessage.ID.create(),
+            sessionID: child,
+            item: { type: "synthetic", delivery, payload: SessionInbox.SyntheticPayload.make({ text }) },
+          })
+          .pipe(Effect.andThen(inbox.promote(child, "input")))
+      yield* promote("First assignment", "queue")
+      const assistantMessageID = SessionMessage.ID.create()
+      yield* bus.publish(SessionEvent.Step.Started, {
+        sessionID: child,
+        assistantMessageID,
+        agent: Agent.ID.make("explore"),
+        model: { id: ID.make("original"), providerID: Provider.ID.make("fake") },
+        started: 0,
+      })
+      yield* bus.publish(SessionEvent.Text.Started, { sessionID: child, assistantMessageID, ordinal: 1 })
+      yield* bus.publish(SessionEvent.Text.Ended, {
+        sessionID: child,
+        assistantMessageID,
+        ordinal: 1,
+        text: "First finding",
+      })
+      yield* bus.publish(SessionEvent.Step.Ended, {
+        sessionID: child,
+        assistantMessageID,
+        finish: "stop",
+        cost: Money.USD.make(0),
+        tokens: { input: 1, output: 1, reasoning: 0, cache: { read: 0, write: 0 } },
+      })
+      const lookup = { sessionID: child, afterSeq: start.durable.seq }
+      const recover = () => store.lastAssistantAfter({ ...lookup, mode: "recovery" })
+      expect(yield* promote("Continue the current task", "steer")).toBe(1)
+      expect((yield* recover())?.id).toBe(assistantMessageID)
+      expect((yield* store.lastAssistantAfter(lookup))?.id).toBe(assistantMessageID)
+      expect(yield* promote("Second assignment", "queue")).toBe(1)
+      expect(yield* recover()).toBeUndefined()
+      expect(yield* store.lastAssistantAfter(lookup)).toBeUndefined()
+      const restart = yield* bus.publish(SessionEvent.Execution.Started, { sessionID: child })
+      expect(
+        yield* store.lastAssistantAfter({ sessionID: child, afterSeq: restart.durable.seq, mode: "recovery" }),
+      ).toBeUndefined()
+    }),
+  )
+
   for (const scenario of ["direct", "background", "cancelled", "resumed", "upgraded"] as const) {
     it.effect(`recovers persisted findings after restart: ${scenario}`, () =>
       Effect.gen(function* () {
@@ -206,6 +269,13 @@ describe("SessionExecution lifecycle", () => {
           { sessionID: child },
           { commit: (seq) => store.claim(child, scenario === "upgraded" ? undefined : seq) },
         )
+        if (scenario === "upgraded") {
+          yield* bus.publish(SessionEvent.AgentSelected, { sessionID: child, agent: Agent.ID.make("explore") })
+          yield* bus.publish(SessionEvent.ModelSelected, {
+            sessionID: child,
+            model: { id: ID.make("original"), providerID: Provider.ID.make("fake") },
+          })
+        }
         if (resumes) {
           yield* bus.publish(SessionEvent.Synthetic, { sessionID: child, text: "Inspect startup" })
         } else {

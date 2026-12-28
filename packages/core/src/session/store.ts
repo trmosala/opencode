@@ -153,9 +153,9 @@ const layer = Layer.effect(
     const messageRow = (messageID: SessionMessage.ID) =>
       db.select().from(SessionMessageTable).where(eq(SessionMessageTable.id, messageID)).get().pipe(Effect.orDie)
 
-    // Shutdown preserves the original claim, including a first synthetic assignment
-    // with no user or idle row. Older claims can only use a durable turn boundary.
-    const recoveryBoundary = Effect.fnUntraced(function* (sessionID: Session.ID, startedSeq: number) {
+    // A queued synthetic assignment can advance the claim within one execution.
+    // Only recovery may look back before a restart to find interrupted output.
+    const reportBoundary = Effect.fnUntraced(function* (sessionID: Session.ID, startedSeq: number, recovery: boolean) {
       const boundary = yield* db
         .select({ start: SessionTable.claim_started_seq, seq: SessionMessageTable.seq })
         .from(SessionTable)
@@ -173,6 +173,7 @@ const layer = Layer.effect(
         .get()
         .pipe(Effect.orDie)
       if (!boundary) return startedSeq
+      if (!recovery) return Math.max(startedSeq, boundary.start ?? startedSeq)
       if (boundary.start != null) return Math.max(boundary.start, boundary.seq ?? boundary.start)
       if (boundary.seq != null) return boundary.seq
 
@@ -181,7 +182,13 @@ const layer = Layer.effect(
       const first = yield* db
         .select({ type: SessionMessageTable.type, seq: SessionMessageTable.seq })
         .from(SessionMessageTable)
-        .where(and(eq(SessionMessageTable.session_id, sessionID), lt(SessionMessageTable.seq, startedSeq)))
+        .where(
+          and(
+            eq(SessionMessageTable.session_id, sessionID),
+            lt(SessionMessageTable.seq, startedSeq),
+            inArray(SessionMessageTable.type, ["synthetic", "assistant"]),
+          ),
+        )
         .orderBy(asc(SessionMessageTable.seq))
         .limit(1)
         .get()
@@ -261,9 +268,9 @@ const layer = Layer.effect(
       }),
       lastAssistantAfter: Effect.fn("SessionStore.lastAssistantAfter")(function* (input) {
         const after =
-          input.mode === "recovery" && input.afterSeq !== undefined
-            ? yield* recoveryBoundary(input.sessionID, input.afterSeq)
-            : input.afterSeq
+          input.afterSeq === undefined
+            ? undefined
+            : yield* reportBoundary(input.sessionID, input.afterSeq, input.mode === "recovery")
         let cursorSeq: number | undefined
         while (true) {
           const rows = yield* db
