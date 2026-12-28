@@ -4,7 +4,9 @@
   "type": "module",
   "license": "MIT",
   "scripts": {
-    "test": "bun test"
+    "typecheck": "bun check --no-script -b",
+    "typecheck:tsc": "tsc -b",
+    "test": "bun test ./test/ ../../script/swarm/"
   },
   "dependencies": {
     "semver": "^7.6.3"

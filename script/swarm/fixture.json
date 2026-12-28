@@ -1,0 +1,343 @@
+{
+  "provenance": "simulated",
+  "workers": [
+    {
+      "id": "worker-explore-1",
+      "assignment": {
+        "id": "assign-alpha",
+        "route": "explore",
+        "budget": {
+          "toolCalls": 4
+        },
+        "model": "synthetic/synthetic-model"
+      },
+      "report": {
+        "status": "complete"
+      },
+      "labels": {
+        "call-1": "evidence"
+      },
+      "messages": [
+        {
+          "id": "msg_synthetic_0000",
+          "type": "user",
+          "text": "[redacted]",
+          "time": {
+            "created": 900
+          }
+        },
+        {
+          "id": "msg_synthetic_0001",
+          "type": "assistant",
+          "agent": "explore",
+          "model": {
+            "providerID": "synthetic",
+            "id": "synthetic-model"
+          },
+          "finish": "tool-calls",
+          "time": {
+            "created": 1000
+          },
+          "content": [
+            {
+              "type": "tool",
+              "id": "call-1",
+              "name": "read",
+              "returned": { "start": 1, "end": 100 },
+              "state": {
+                "status": "completed",
+                "input": {
+                  "path": "src/alpha.ts",
+                  "offset": 1,
+                  "limit": 100
+                },
+                "content": [
+                  {
+                    "type": "text",
+                    "text": "[redacted]"
+                  }
+                ]
+              },
+              "time": {
+                "created": 1001
+              }
+            },
+            {
+              "type": "tool",
+              "id": "call-2",
+              "name": "grep",
+              "state": {
+                "status": "completed",
+                "input": {
+                  "pattern": "TODO",
+                  "path": "src"
+                },
+                "content": [
+                  {
+                    "type": "text",
+                    "text": "[redacted]"
+                  }
+                ]
+              },
+              "time": {
+                "created": 1002
+              }
+            },
+            {
+              "type": "tool",
+              "id": "call-3",
+              "name": "read",
+              "state": {
+                "status": "error",
+                "input": {
+                  "path": "src/missing.ts"
+                },
+                "error": {
+                  "type": "permission.rejected",
+                  "message": "[redacted]"
+                }
+              },
+              "time": {
+                "created": 1003
+              }
+            }
+          ]
+        },
+        {
+          "id": "msg_synthetic_0002",
+          "type": "assistant",
+          "agent": "explore",
+          "model": {
+            "providerID": "synthetic",
+            "id": "synthetic-model"
+          },
+          "finish": "stop",
+          "time": {
+            "created": 1010
+          },
+          "content": [
+            {
+              "type": "text",
+              "text": "[redacted summary]"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "worker-explore-2",
+      "assignment": {
+        "id": "assign-beta",
+        "route": "explore",
+        "budget": {
+          "toolCalls": 2
+        },
+        "model": "synthetic/synthetic-model#high"
+      },
+      "report": {
+        "status": "partial"
+      },
+      "labels": {},
+      "messages": [
+        {
+          "id": "msg_synthetic_0003",
+          "type": "assistant",
+          "agent": "general",
+          "model": {
+            "providerID": "synthetic",
+            "id": "synthetic-model",
+            "variant": "low"
+          },
+          "finish": "tool-calls",
+          "time": {
+            "created": 2000
+          },
+          "content": [
+            {
+              "type": "tool",
+              "id": "call-4",
+              "returned": { "start": 50, "end": 149 },
+              "name": "read",
+              "state": {
+                "status": "completed",
+                "input": {
+                  "path": "src/alpha.ts",
+                  "offset": 50,
+                  "limit": 100
+                },
+                "content": [
+                  {
+                    "type": "text",
+                    "text": "[redacted]"
+                  }
+                ]
+              },
+              "time": {
+                "created": 2001
+              }
+            },
+            {
+              "type": "tool",
+              "id": "call-5",
+              "name": "grep",
+              "state": {
+                "status": "completed",
+                "input": {
+                  "pattern": "TODO",
+                  "path": "src",
+                  "limit": 20
+                },
+                "content": [
+                  {
+                    "type": "text",
+                    "text": "[redacted]"
+                  }
+                ]
+              },
+              "time": {
+                "created": 2002
+              }
+            },
+            {
+              "type": "tool",
+              "id": "call-6",
+              "name": "read",
+              "state": {
+                "status": "error",
+                "input": {
+                  "path": "src/missing.ts"
+                },
+                "error": {
+                  "type": "permission.rejected",
+                  "message": "[redacted]"
+                }
+              },
+              "time": {
+                "created": 2003
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "worker-review-1",
+      "assignment": {
+        "id": "assign-gamma",
+        "route": "review",
+        "model": "synthetic/other-model"
+      },
+      "labels": {
+        "call-7": "verification",
+        "call-8": "evidence"
+      },
+      "messages": [
+        {
+          "id": "msg_synthetic_0004",
+          "type": "assistant",
+          "agent": "review",
+          "model": {
+            "providerID": "synthetic",
+            "id": "synthetic-model"
+          },
+          "finish": "tool-calls",
+          "time": {
+            "created": 3000
+          },
+          "content": [
+            {
+              "type": "tool",
+              "id": "call-7",
+              "name": "read",
+              "returned": { "start": 1, "end": 100 },
+              "state": {
+                "status": "completed",
+                "input": {
+                  "path": "src/alpha.ts",
+                  "offset": 1,
+                  "limit": 100
+                },
+                "content": [
+                  {
+                    "type": "text",
+                    "text": "[redacted]"
+                  }
+                ]
+              },
+              "time": {
+                "created": 3001
+              }
+            },
+            {
+              "type": "tool",
+              "id": "call-8",
+              "name": "read",
+              "returned": { "start": 1, "end": 12 },
+              "state": {
+                "status": "completed",
+                "input": {
+                  "path": "src/beta.ts"
+                },
+                "content": [
+                  {
+                    "type": "text",
+                    "text": "[redacted]"
+                  }
+                ]
+              },
+              "time": {
+                "created": 3002
+              }
+            },
+            {
+              "type": "tool",
+              "id": "call-9",
+              "name": "webfetch",
+              "state": {
+                "status": "error",
+                "input": {
+                  "url": "https://example.invalid/redacted"
+                },
+                "error": {
+                  "type": "Timeout",
+                  "message": "[redacted]",
+                  "status": 504
+                }
+              },
+              "time": {
+                "created": 3003
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "worker-unassigned",
+      "report": {
+        "status": "failed"
+      },
+      "messages": [
+        {
+          "id": "msg_synthetic_0005",
+          "type": "assistant",
+          "agent": "explore",
+          "model": {
+            "providerID": "synthetic",
+            "id": "synthetic-model"
+          },
+          "finish": "length",
+          "time": {
+            "created": 4000
+          },
+          "content": [
+            {
+              "type": "text",
+              "text": "[redacted]"
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}
