@@ -358,6 +358,14 @@ const lowerMessages = Effect.fnUntraced(function* (request: LLMRequest, breakpoi
   const normalizeID = request.model.id.includes("mistral.") ? MistralToolID.normalizer(request) : (id: string) => id
   const providerMetadataKey = Api.record(request.model.api).metadataKey ?? request.model.provider
   const hoistImages = !keepToolImagesInline(request.model.id)
+  // Bedrock validates reasoning against the original conversation, including native tool blocks.
+  const rewriteTools =
+    request.toolChoice?.type === "none" &&
+    request.messages.some(
+      (message) =>
+        message.role === "tool" ||
+        (message.role === "assistant" && message.content.some((part) => part.type === "tool-call")),
+    )
   // Bedrock expects parallel tool results before any images hoisted beside them.
   const pendingImages: BedrockMedia.ImageBlock[] = []
   const flushImages = () => {
@@ -413,6 +421,7 @@ const lowerMessages = Effect.fnUntraced(function* (request: LLMRequest, breakpoi
           continue
         }
         if (part.type === "reasoning") {
+          if (rewriteTools) continue
           const signature = reasoningSignature(part, providerMetadataKey)
           const redactedData = reasoningRedactedData(part, providerMetadataKey)
           if (signature === undefined && redactedData !== undefined) {
@@ -426,7 +435,7 @@ const lowerMessages = Effect.fnUntraced(function* (request: LLMRequest, breakpoi
         if (part.type === "tool-call") {
           // Converse requires toolConfig for native tool history. Keep the evidence on text-only steps.
           content.push(
-            request.toolChoice?.type === "none"
+            rewriteTools
               ? { text: `Previous call ${part.name} (${part.id}): ${ProviderShared.encodeJson(part.input)}` }
               : lowerToolCall(part, normalizeID),
           )
@@ -439,7 +448,7 @@ const lowerMessages = Effect.fnUntraced(function* (request: LLMRequest, breakpoi
 
     const content: BedrockUserBlock[] = []
     for (const part of message.content) {
-      if (request.toolChoice?.type === "none") {
+      if (rewriteTools) {
         content.push({ text: `Previous ${part.result.type === "error" ? "error" : "result"} (${part.id}):` })
         for (const item of yield* lowerToolResultContent(part, documentNames)) {
           content.push("json" in item ? { text: ProviderShared.encodeJson(item.json) } : item)

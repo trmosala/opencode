@@ -393,6 +393,10 @@ describe("Bedrock Converse route", () => {
           Message.user("Check the weather"),
           Message.assistant([ToolCallPart.make({ id: "tool_1", name: "lookup", input: { query: "weather" } })]),
           Message.tool({ id: "tool_1", name: "lookup", result: { forecast: "sunny" } }),
+          Message.assistant([
+            { type: "reasoning", text: "Checking forecast", providerMetadata: { bedrock: { signature: "sig_1" } } },
+            { type: "text", text: "Forecast checked" },
+          ]),
           Message.user("Report findings"),
         ],
         toolChoice: { type: "none" },
@@ -403,12 +407,10 @@ describe("Bedrock Converse route", () => {
         { role: "assistant", content: [{ text: expect.stringContaining("lookup (tool_1)") }] },
         {
           role: "user",
-          content: [
-            { text: expect.stringContaining("tool_1") },
-            { text: expect.stringContaining("sunny") },
-            { text: "Report findings" },
-          ],
+          content: [{ text: expect.stringContaining("tool_1") }, { text: expect.stringContaining("sunny") }],
         },
+        { role: "assistant", content: [{ text: "Forecast checked" }] },
+        { role: "user", content: [{ text: "Report findings" }] },
       ])
     }),
   )
