@@ -158,6 +158,7 @@ export interface MockServerConfig {
   fileContent?: (path: string) => MockFileContent | Promise<MockFileContent>
   // Paths become directory entries.
   findFiles?: (input: { query: string; dirs?: string; limit?: number; directory: string }) => unknown[]
+  flags?: Record<string, boolean>
   sessionStatus?: Resolvable<Record<string, { type: string }>>
   inbox?: unknown[] | (() => unknown[])
   onPrompt?: (input: { sessionID: string; body: Schema.JsonObject }) => void
@@ -931,7 +932,7 @@ function mockHandlers(
 
             return {
               location: location(config, directory),
-              data: Predicate.isFunction(config.commands) ? config.commands(directory) : config.commands ?? [],
+              data: Predicate.isFunction(config.commands) ? config.commands(directory) : (config.commands ?? []),
             }
           }),
         skill: () => Effect.sync(() => ({ location: location(config), data: resolve(config.skills ?? []) })),
@@ -973,9 +974,11 @@ function mockHandlers(
           Effect.sync(() => ({ location: location(config), data: resolve(config.websearchProviders ?? []) })),
         // No scenario signs in to an OpenCode Console workspace, so none has usage limits.
         usageLimits: () => Effect.succeed({ location: location(config), data: null }),
-        // No scenario turns on a feature flag, so every flag is off.
         flagList: (ctx) =>
-          Effect.sync(() => ({ location: location(config, requestDirectory(config, ctx.request)), data: {} })),
+          Effect.sync(() => ({
+            location: location(config, requestDirectory(config, ctx.request)),
+            data: config.flags ?? {},
+          })),
         // No scenario runs background jobs (Code Mode scripts or subagent work), so none is running.
         jobList: () => Effect.succeed({ data: [] }),
         automationList: (ctx) =>
@@ -990,8 +993,15 @@ function mockHandlers(
             const list = config.automations ?? []
             const index = list.findIndex((item) => item.id === ctx.params.automationID)
 
-            if (index === -1) return Effect.fail(new MockNotFound({ message: `Automation not found: ${ctx.params.automationID}` }))
-            const updated: AutomationInfo = { ...list[index]!, status: "paused", time: { ...list[index]!.time, updated: Date.now() } }
+            if (index === -1)
+              return Effect.fail(new MockNotFound({ message: `Automation not found: ${ctx.params.automationID}` }))
+
+            const updated: AutomationInfo = {
+              ...list[index]!,
+              status: "paused",
+              time: { ...list[index]!.time, updated: Date.now() },
+            }
+
             list[index] = updated
 
             return Effect.succeed({ data: updated })
@@ -1001,8 +1011,15 @@ function mockHandlers(
             const list = config.automations ?? []
             const index = list.findIndex((item) => item.id === ctx.params.automationID)
 
-            if (index === -1) return Effect.fail(new MockNotFound({ message: `Automation not found: ${ctx.params.automationID}` }))
-            const updated: AutomationInfo = { ...list[index]!, status: "active", time: { ...list[index]!.time, updated: Date.now() } }
+            if (index === -1)
+              return Effect.fail(new MockNotFound({ message: `Automation not found: ${ctx.params.automationID}` }))
+
+            const updated: AutomationInfo = {
+              ...list[index]!,
+              status: "active",
+              time: { ...list[index]!.time, updated: Date.now() },
+            }
+
             list[index] = updated
 
             return Effect.succeed({ data: updated })
@@ -1012,7 +1029,8 @@ function mockHandlers(
             const list = config.automations ?? []
             const index = list.findIndex((item) => item.id === ctx.params.automationID)
 
-            if (index === -1) return Effect.fail(new MockNotFound({ message: `Automation not found: ${ctx.params.automationID}` }))
+            if (index === -1)
+              return Effect.fail(new MockNotFound({ message: `Automation not found: ${ctx.params.automationID}` }))
 
             const item = list[index]!
 
@@ -1033,7 +1051,8 @@ function mockHandlers(
             const list = config.automations ?? []
             const index = list.findIndex((item) => item.id === ctx.params.automationID)
 
-            if (index === -1) return Effect.fail(new MockNotFound({ message: `Automation not found: ${ctx.params.automationID}` }))
+            if (index === -1)
+              return Effect.fail(new MockNotFound({ message: `Automation not found: ${ctx.params.automationID}` }))
             list.splice(index, 1)
 
             return noContent
@@ -1526,7 +1545,7 @@ function mockHandlers(
         // Like the server: an idle session has nothing running to interrupt.
         sessionInterrupt: (ctx) =>
           Effect.succeed({
-            interrupted: resolve(config.sessionStatus ?? {})[ctx.params.sessionID]?.type === "running",
+            interrupted: (resolve(config.sessionStatus ?? {})[ctx.params.sessionID]?.type ?? "idle") !== "idle",
           }),
         // The mock runs no agent loop, so every session is already idle.
         sessionWait: () => noContent,

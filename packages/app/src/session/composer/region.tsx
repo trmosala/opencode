@@ -43,6 +43,8 @@ import { SessionFreeLimitPanel, useFreeLimit } from "./free-limit-panel"
 import { reuseActivityItems, SessionActivityChips, type SessionActivityItem } from "./activity-chips"
 import { SessionComposerLane, useComposerLaneAlignment } from "./composer-lane"
 import { SessionTodoPill } from "./todo-pill"
+import { createSwarm, type SwarmMember } from "@/session/swarm/swarm"
+import { SessionSwarmPill } from "@/session/swarm/swarm-panel"
 import { sessionTodos, todoFinished } from "./todos"
 import { useOpenSessionRoute } from "../session-identity-header"
 import { resolveSessionComposerSelection } from "./selection"
@@ -599,6 +601,30 @@ export function ActiveSessionComposerRegion(props: {
     return props.session.data.info()?.outcome
   }
 
+  // Every child of the primary session, running or finished, while the swarm flag is on. Off, no transcript is read.
+  const swarm = createSwarm({
+    sessionID: () =>
+      data.location.flag("swarm", { directory: location().directory }) && !props.session.data.isChild()
+        ? props.session.identity.params.id
+        : undefined,
+    sessions: data.session.list,
+    status: data.session.status,
+    messages: data.session.message.list,
+    jobs: props.model.region.state.background.jobs,
+  })
+
+  const swarmModelName = (ref: NonNullable<SwarmMember["model"]>) =>
+    modelLabels().get(composerModelLabelKey(ref.providerID, ref.id))?.model ?? ref.id
+
+  // Interrupts the child with everything its tree still runs; a rejection reaches the dashboard's row.
+  const stopSwarmMember = (member: SwarmMember) =>
+    Promise.all([
+      ...(data.session.status(member.sessionID) === "running"
+        ? [server.api.session.interrupt({ sessionID: member.sessionID })]
+        : []),
+      ...member.jobs.map(props.model.region.state.background.cancelJob),
+    ]).then(() => undefined)
+
   const freeLimit = useFreeLimit(() => props.model.composer.model.paid)
 
   return (
@@ -637,6 +663,16 @@ export function ActiveSessionComposerRegion(props: {
             <Show when={todosVisible()}>
               <SessionTodoPill todos={todos()} />
             </Show>
+            <SessionSwarmPill
+              members={swarm()}
+              modelName={swarmModelName}
+              onOpen={(member) => {
+                const current = props.session.identity.params.id
+
+                if (current) openRoute(current, member.sessionID)
+              }}
+              onStop={stopSwarmMember}
+            />
             <SessionPluginPills session={props.view()} screen={props.screen} alignment={alignment} />
           </SessionComposerLane>
           <SessionQueuePanel queue={props.model.queue} hidden={props.model.region.state.blocked()} />

@@ -330,6 +330,8 @@ export function createSessionRequestModel() {
       blocking,
       tasks,
       scripts,
+      // Running jobs anywhere in the session's tree, for the swarm dashboard.
+      jobs: runningJobs,
       cancelJob,
       move: moveToBackground,
       steer,

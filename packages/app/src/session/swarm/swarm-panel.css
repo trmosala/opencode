@@ -1,0 +1,130 @@
+[data-composer-pill-panel][data-slot="session-swarm-panel"] {
+  width: max-content;
+  --swarm-width: min(440px, calc(100vw - 32px));
+  min-width: min(var(--swarm-width), max(var(--kb-popper-anchor-width, 0px), 280px));
+  max-width: var(--swarm-width);
+}
+
+[data-slot="session-swarm-row"] {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  padding: 4px 6px;
+  border-radius: 4px;
+  font-size: 13px;
+  line-height: var(--line-height-compact);
+  letter-spacing: -0.04px;
+  color: var(--v2-text-text-base);
+}
+
+[data-slot="session-swarm-row-head"] {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  min-height: 24px;
+}
+
+[data-slot="session-swarm-assignment"] {
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+[data-slot="session-swarm-row-head"] > button {
+  flex-shrink: 0;
+}
+
+[data-slot="session-swarm-status"] {
+  flex-shrink: 0;
+  font-size: 11px;
+  color: var(--v2-text-text-muted);
+  white-space: nowrap;
+
+  [data-status="failed"] & {
+    color: var(--v2-state-fg-danger);
+  }
+
+  [data-status="succeeded"] & {
+    color: var(--v2-state-fg-success);
+  }
+}
+
+[data-slot="session-swarm-glyph"] {
+  color: var(--v2-icon-icon-muted);
+
+  [data-status="succeeded"] & {
+    color: var(--v2-state-fg-success);
+  }
+
+  [data-status="failed"] & {
+    color: var(--v2-state-fg-danger);
+  }
+}
+
+/* Model, variant and job count sit under the agent's name, on the text after the glyph. */
+[data-slot="session-swarm-meta"] {
+  display: flex;
+  flex-wrap: wrap;
+  overflow-wrap: anywhere;
+  gap: 0 8px;
+  min-width: 0;
+  padding-inline-start: 22px;
+  font-size: 11px;
+  color: var(--v2-text-text-faint);
+
+  &:empty {
+    display: none;
+  }
+}
+
+[data-slot="session-swarm-error"] {
+  padding-inline-start: 22px;
+  font-size: 12px;
+  color: var(--v2-state-fg-danger);
+  overflow-wrap: anywhere;
+}
+
+[data-slot="session-swarm-report"] {
+  padding-inline-start: 22px;
+
+  > summary {
+    display: flex;
+    gap: 8px;
+    align-items: center;
+    width: fit-content;
+    cursor: pointer;
+    font-size: 12px;
+    color: var(--v2-text-text-muted);
+    border-radius: 4px;
+    outline: none;
+
+    &:focus-visible {
+      outline: 2px solid var(--v2-border-border-focus);
+      outline-offset: 1px;
+    }
+  }
+}
+
+[data-slot="session-swarm-unverified"] {
+  color: var(--v2-state-fg-warning);
+}
+
+[data-slot="session-swarm-source"] {
+  margin-top: 4px;
+  overflow-wrap: anywhere;
+  font-size: 11px;
+  color: var(--v2-text-text-muted);
+}
+
+[data-slot="session-swarm-report-body"] {
+  max-height: 160px;
+  margin-top: 4px;
+  overflow-y: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font-size: 12px;
+  line-height: var(--line-height-compact);
+  color: var(--v2-text-text-base);
+}

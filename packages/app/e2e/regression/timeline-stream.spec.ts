@@ -26,6 +26,7 @@ import {
   shell,
   status,
   stepStarted,
+  subagentReport,
   textPart,
   toolPart,
   userMessage,
@@ -639,6 +640,105 @@ test("shows a background subagent's outcome as its own row where it finished", a
   await expect(notice.locator('[data-slot="icon-svg"]')).toHaveCount(0)
   await notice.click()
   await expect(page).toHaveURL(new RegExp(`/session/${childID}$`))
+})
+
+test("opens the swarm dashboard from the keyboard and interrupts only the running child", async ({ page }) => {
+  const runningID = "ses_swarm_running"
+
+  const child = (id: string, title: string, created: number, input: Partial<ReturnType<typeof session>> = {}) =>
+    session({ id, parentID: sessionID, title, agent: "explore", time: { created, updated: created }, ...input })
+
+  const timeline = await setupTimeline(page, {
+    flags: { swarm: true },
+    sessions: [
+      session(),
+      child(runningID, "Trace the reducer", 1700000000001, {
+        model: { id: "model-swarm", providerID: "provider", variant: "high" },
+      }),
+      child("ses_swarm_full", "Map the inbox", 1700000000002, { outcome: "succeeded" }),
+      child("ses_swarm_partial", "Audit the queue", 1700000000003, { outcome: "failed" }),
+      child("ses_swarm_none", "Check the cursor", 1700000000004, { outcome: "interrupted" }),
+      child("ses_swarm_legacy", "Read the history", 1700000000005),
+    ],
+    sessionStatus: { [sessionID]: { type: "idle" }, [runningID]: { type: "busy" } },
+  })
+
+  await timeline.send([
+    ...subagentReport("ses_swarm_full", "msg_swarm_full", "completed", "Inbox mapped", {
+      availability: "full",
+      messageID: "msg_source_full",
+      route: { agent: "build", model: { providerID: "provider", id: "model-actual", variant: "medium" } },
+      validity: "unknown",
+      verification: "unverified",
+    }),
+    ...subagentReport("ses_swarm_partial", "msg_swarm_partial", "error", "Queue half audited", {
+      availability: "partial",
+      messageID: "msg_swarm_partial",
+      validity: "incomplete",
+      verification: "unverified",
+    }),
+    ...subagentReport("ses_swarm_none", "msg_swarm_none", "cancelled", "Cursor check stopped", {
+      availability: "none",
+      validity: "unknown",
+      verification: "unverified",
+    }),
+    ...subagentReport("ses_swarm_legacy", "msg_swarm_legacy", "completed", "History read"),
+  ])
+
+  const pill = page.locator('[data-slot="session-swarm-pill"]')
+  await expect(pill).toHaveAccessibleName("5 subagents · 1 running · 1 failed")
+  await pill.focus()
+  await pill.press("Enter")
+
+  const panel = page.locator('[data-slot="session-swarm-panel"]')
+  await expect(panel).toBeVisible()
+  const row = (title: string) => panel.locator('[data-slot="session-swarm-row"]').filter({ hasText: title })
+  await expect(panel.locator('[data-slot="session-swarm-status"]')).toHaveText([
+    "Running",
+    "Done",
+    "Failed",
+    "Interrupted",
+    "Idle",
+  ])
+  await expect(row("Trace the reducer").locator('[data-slot="session-swarm-meta"]')).toHaveText(
+    /Configured: model-swarm\s*high/,
+  )
+
+  const expectReport = async (title: string, label: RegExp, body: string) => {
+    const details = row(title).locator('[data-slot="session-swarm-report"]')
+    await expect(details.locator("summary")).toHaveText(label)
+    await expect(details.locator('[data-slot="session-swarm-report-body"]')).toBeHidden()
+    await details.locator("summary").click()
+    await expect(details.locator('[data-slot="session-swarm-report-body"]')).toHaveText(body)
+  }
+
+  await expectReport("Map the inbox", /Full report, not verified/, "Inbox mapped")
+  await expect(row("Map the inbox").getByText("Report by build · provider/model-actual#medium")).toBeVisible()
+  await expect(row("Map the inbox").getByText("Source message: msg_source_full")).toBeVisible()
+  await expectReport("Audit the queue", /Partial output, not verified/, "Queue half audited")
+  await expectReport("Check the cursor", /No report/, "Cursor check stopped")
+  await expectReport("Read the history", /^Report$/, "History read")
+
+  // Only the running child offers an interrupt, and it targets that child alone.
+  const stop = panel.getByRole("button", { name: "Interrupt subagent", exact: true })
+  await expect(stop).toHaveCount(1)
+  const held = await holdRoute(page, /\/api\/session\/[^/]+\/interrupt/, { method: "POST" })
+  await row("Trace the reducer").getByRole("button", { name: "Interrupt subagent", exact: true }).click()
+  expect(new URL((await held.arrived).url()).pathname).toContain(`/session/${runningID}/interrupt`)
+  const stopping = row("Trace the reducer").getByRole("button", { name: "Interrupting…", exact: true })
+  await expect(stopping).toHaveAttribute("aria-busy", "true")
+  held.release()
+  await expect(stop).toHaveCount(1)
+  expect(held.requests).toHaveLength(1)
+
+  // The runtime reports the child idle, so the dashboard stops offering the interrupt.
+  await timeline.send(status("idle", 1, runningID))
+  await expect(pill).toHaveAccessibleName("5 subagents · 0 running · 1 failed")
+  await expect(stop).toHaveCount(0)
+
+  await page.keyboard.press("Escape")
+  await expect(panel).toBeHidden()
+  await expect(pill).toBeFocused()
 })
 
 test("holds undelivered input still while live status above it comes and goes", async ({ page }) => {
