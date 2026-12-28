@@ -12,6 +12,8 @@ type ToolPart = {
   type: "tool"
   id: string
   name: string
+  executed?: boolean
+  returned?: unknown
   state: { status: ToolStatus; input: Record<string, unknown> | string; error?: ToolError }
   time?: { created?: number }
 }
@@ -29,9 +31,8 @@ export type Input = { provenance?: "measured" | "simulated"; workers: ReadonlyAr
 type Scope = { key: string; tool: string; start: number; end: number }
 type Call = { worker: string; part: ToolPart; label?: Label; index: number; scope?: Scope }
 type ScopedCall = Call & { scope: Scope }
-type Repeat = { call: ScopedCall; repeat: boolean }
+type Repeat = { call: ScopedCall; repeat: boolean; involved: boolean }
 
-const READ_MAX_LINES = 2000
 const TOOL_STATUSES = ["completed", "error", "running", "streaming"] as const
 const TOOL_STATUS_SET = new Set<unknown>(TOOL_STATUSES)
 const BUILTIN_TOOLS = new Set([
@@ -55,6 +56,9 @@ const DETERMINISTIC_ERROR = new Set([
   "InvalidArgument",
   "ValidationError",
   "PermissionDenied",
+  "permission.rejected",
+  "tool.input-json",
+  "provider.unsupported-operation",
 ])
 
 export function evaluate(input: Input) {
@@ -246,6 +250,7 @@ function isToolRecord(part: Record<string, unknown>) {
   const state = part.state
   const time = part.time
   if (typeof part.id !== "string" || typeof part.name !== "string" || !isRecord(state)) return false
+  if (part.executed !== undefined && typeof part.executed !== "boolean") return false
   if (!TOOL_STATUS_SET.has(state.status)) return false
   const input = state.status === "streaming" ? typeof state.input === "string" : isRecord(state.input)
   const error =
@@ -284,12 +289,11 @@ function inputOf(part: ToolPart) {
 function scopeOf(part: ToolPart): Scope | undefined {
   const input = inputOf(part)
   if (part.name === "read" && typeof input.path === "string" && input.path.trim()) {
-    // Core treats zero as line one. A negative offset is relative to EOF, which the input does not tell us.
-    const offset = input.offset ?? 1
-    if (typeof offset !== "number" || !Number.isSafeInteger(offset) || offset < 0) return undefined
-    const start = offset || 1
-    const limit = Math.min(Math.max(typeof input.limit === "number" ? input.limit : READ_MAX_LINES, 1), READ_MAX_LINES)
-    return { key: `read\0${input.path}`, tool: "read", start, end: start + limit - 1 }
+    // EOF adjustment and byte truncation can both change the requested range.
+    const range = part.returned
+    if (!isRecord(range) || !isCount(range.start) || !isCount(range.end)) return undefined
+    if (range.start < 1 || range.end < range.start || !Number.isSafeInteger(range.end)) return undefined
+    return { key: `read\0${input.path}`, tool: "read", start: range.start, end: range.end }
   }
   if ((part.name === "grep" || part.name === "glob") && typeof input.pattern === "string")
     return { key: `${part.name}\0${stableJson({ ...input, limit: undefined })}`, tool: part.name, start: 0, end: 0 }
@@ -301,18 +305,20 @@ function crossWorkerRepeats(calls: ReadonlyArray<Call>): Repeat[] {
   const ordered = calls
     .filter((call): call is ScopedCall => call.part.state.status === "completed" && call.scope !== undefined)
     .toSorted((a, b) => (a.part.time?.created ?? 0) - (b.part.time?.created ?? 0) || a.index - b.index)
-  return ordered.map((call, position) => ({
-    call,
-    repeat: ordered.some(
-      (other, index) =>
-        (call.label === "verification" || index < position) &&
-        other.label !== "verification" &&
-        other.worker !== call.worker &&
-        other.scope.key === call.scope.key &&
-        other.scope.start <= call.scope.end &&
-        call.scope.start <= other.scope.end,
-    ),
-  }))
+  return ordered.map((call, position) => {
+    const verification = call.label === "verification"
+    const repeat = ordered.some(
+      (other, index) => (verification || index < position) && other.label !== "verification" && overlaps(call, other),
+    )
+    const involved = repeat || (!verification && ordered.some((other) => overlaps(call, other)))
+    return { call, repeat, involved }
+  })
+}
+
+function overlaps(a: ScopedCall, b: ScopedCall) {
+  return (
+    a.worker !== b.worker && a.scope.key === b.scope.key && a.scope.start <= b.scope.end && b.scope.start <= a.scope.end
+  )
 }
 
 function isDuplicate(item: Repeat) {
@@ -323,7 +329,7 @@ function duplicateGroups(repeats: ReadonlyArray<Repeat>, workerIndex: ReadonlyMa
   return (
     [...new Set(repeats.filter(isDuplicate).map((item) => item.call.scope.key))]
       .map((key) => {
-        const members = repeats.filter((item) => item.call.scope.key === key)
+        const members = repeats.filter((item) => item.involved && item.call.scope.key === key)
         return {
           tool: members[0]?.call.scope.tool,
           workers: [...new Set(members.map((item) => workerIndex.get(item.call.worker) ?? 0))]
@@ -346,7 +352,7 @@ function assignmentUsage(workers: ReadonlyArray<Worker>, calls: ReadonlyArray<Ca
     return {
       label: `a${position + 1}`,
       budget: members.map((worker) => worker.assignment?.budget?.toolCalls).find((value) => value !== undefined),
-      used: calls.filter((call) => members.some((worker) => worker.id === call.worker)).length,
+      used: calls.filter((call) => !call.part.executed && members.some((worker) => worker.id === call.worker)).length,
       complete: members.some((worker) => worker.report?.status === "complete"),
     }
   })

@@ -8,6 +8,7 @@ const read = (id: string, path: string, offset: number, limit: number, created: 
   type: "tool",
   id,
   name: "read",
+  returned: { start: offset, end: offset + limit - 1 },
   state: { status: "completed", input: { path, offset, limit } },
   time: { created },
 })
@@ -151,17 +152,63 @@ describe("swarm evaluate", () => {
     ])
   })
 
-  test("offset zero starts on line one; tail and fractional offsets have no usable absolute range", () => {
+  test("uses returned lines after EOF adjustment and byte truncation, leaving unknown ranges unassessed", () => {
     const workers = [
-      worker("first", [read("a", "f", 0, 10, 1)]),
-      worker("next", [read("b", "f", 11, 10, 2)]),
-      worker("tail", [read("c", "f", -5, 5, 3)], { labels: { c: "verification" } }),
-      worker("invalid", [read("d", "f", 1.5, 1, 4)]),
+      worker("past", [{ ...read("a", "f", 9, 2, 1), returned: { start: 4, end: 5 } }]),
+      worker("direct", [read("b", "f", 4, 2, 2)]),
+      worker("short", [{ ...read("c", "f", 1, 100, 3), returned: { start: 1, end: 3 } }]),
+      worker("unknown", [{ ...read("d", "f", 1, 10, 4), returned: undefined }]),
+      worker("invalid", [{ ...read("e", "f", 1, 10, 5), returned: { start: 5, end: 4 } }]),
+      worker("tail", [{ ...read("v", "f", -2, 2, 6), returned: { start: 4, end: 5 } }], {
+        labels: { v: "verification" },
+      }),
     ]
     const result = evaluate(parseInput({ workers }))
-    expect(result.fileReads).toEqual({ assessed: 2, unassessed: 2, duplicate: 0, corroborating: 0, duplicateRate: 0 })
+    expect(result.fileReads).toEqual({
+      assessed: 4,
+      unassessed: 2,
+      duplicate: 1,
+      corroborating: 1,
+      duplicateRate: 0.25,
+    })
     expect(result.repeatReads.unassessed).toBe(2)
-    expect(result.verification).toEqual({ declared: 1, corroborating: 0 })
+  })
+
+  test("only groups the original, duplicate and overlapping verifier on a shared path", () => {
+    const workers = [
+      worker("first", [read("a", "f", 1, 10, 1)]),
+      worker("next", [read("b", "f", 9, 2, 2)]),
+      worker("other", [read("c", "f", 100, 11, 3)]),
+      worker("review", [read("v", "f", 1, 2, 0)], { labels: { v: "verification" } }),
+    ]
+    expect(evaluate(parseInput({ workers })).repeatReads.groups).toEqual([
+      { id: "g1", tool: "read", workers: ["w1", "w2", "w4"], calls: 3, duplicates: 1 },
+    ])
+  })
+
+  test("includes hosted tools in totals but only charges local attempts", () => {
+    const assignment = { id: "a", budget: { toolCalls: 1 } }
+    const calls = [read("a", "f", 1, 2, 1), { ...read("b", "g", 1, 2, 2), executed: true }]
+    const report = evaluate(parseInput({ workers: [worker("one", calls, { assignment })] }))
+    expect(report.toolCalls.total).toBe(2)
+    expect(report.budget.within).toBe(1)
+    expect(() => parseInput({ workers: [worker("one", [{ ...calls[1], executed: "true" }])] })).toThrow()
+  })
+
+  test("matches repeated Core permission failures and leaves generic failures unclassified", () => {
+    const calls = ["permission.rejected", "permission.rejected", "tool.execution", "tool.execution"].map((type, i) => ({
+      type: "tool",
+      name: "edit",
+      id: `e${i}`,
+      state: { status: "error", input: { path: "file" }, error: { type, message: "[redacted]" } },
+    }))
+    expect(evaluate(parseInput({ workers: [worker("one", calls)] })).errors).toEqual({
+      total: 4,
+      deterministic: 2,
+      unclassified: 2,
+      transient: 0,
+      repeatedDeterministic: 1,
+    })
   })
 
   test("a shared assignment that uses its last call is still within budget", () => {

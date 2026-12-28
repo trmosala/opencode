@@ -4,6 +4,7 @@
 
 ## Reporting replay
 
+Requires the desktop bridge and replay script from [#126](https://github.com/trmosala/opencode/pull/126).
 Run from the worktree root. This command uses the desktop test preload for Electron and an in-memory WPP worker.
 
 ```sh
@@ -62,17 +63,20 @@ unparsable `assignment.model`.
 - `toolCalls`: totals by status and built-in tool name (others are `other`).
 - `fileReads`: completed `read` calls only. `duplicateRate` divides cross-worker duplicates by assessed reads
   (including independent checks), rounded to three decimals or `null` with no assessed reads. Completed reads
-  without a usable path or with a negative (end-relative) offset are unassessed because the file length is unknown.
-  Offset zero starts at line one. Compare runs only with the same range and verification rules.
+  missing either a usable path or a valid returned range are unassessed. Before redacting the output, add
+  `"returned": { "start": 4, "end": 5 }` to the tool part alongside `state` for lines 4–5 (inclusive, one-based).
+  Omit it if unknown. Requested offsets and limits can differ from the result after EOF or byte truncation.
 - `repeatReads`: completed `read` calls whose line range overlaps, and `grep`/`glob` calls with the same parameters
   (ignoring `limit`), made earlier by a different worker. Groups are candidates for one owner sharing findings.
 - `verification`: completed checks that overlap a different worker's primary investigation count as `corroborating`
   in either order. Checks never make a primary investigation redundant. Overlap does not prove agreement.
 - `errors`: transient (408, 429, 5xx or timeout, rate-limit, network and overload types), deterministic
-  (`NotFound`, `InvalidInput`, `InvalidArgument`, `ValidationError`, `PermissionDenied`) or unclassified.
+  (`permission.rejected`, `tool.input-json`, `provider.unsupported-operation`, `NotFound`, `InvalidInput`,
+  `InvalidArgument`, `ValidationError`, `PermissionDenied`) or unclassified (including generic `tool.execution`).
   A repeated deterministic error requires the same tool, input, error type and status.
-- `reports`, `contribution` (evidence-labelled workers; assignments with a complete report), `budget` (tool calls
-  per assignment vs `budget.toolCalls`). Workers sharing an assignment share one budget. Conflicting explicit
+- `reports`, `contribution` (evidence-labelled workers; assignments with a complete report), `budget` (local calls
+  per assignment vs `budget.toolCalls`). Preserve the optional boolean `executed` on tool parts: `true` means
+  provider-run, included in totals but excluded from budgets. Workers sharing an assignment share one budget. Conflicting explicit
   limits are rejected, including conflicts with a zero limit. Labels must reference that worker's own tool calls.
 - `routing.agent`: assignment `route` vs assistant `agent`. A known mismatch wins. Missing agent or model
   evidence on any assistant message prevents a confirmed match for that field.

@@ -37,7 +37,14 @@ A bridge run is not an upstream request count. `witnessedRequests` sums observed
 
 ## Verification
 
-Use the pinned Bun version. Run each command from the indicated directory.
+Use the pinned Bun version. The repository checks, `packages/script` tests and `test/swarm-profiles.test.ts` run on #129 alone.
+For the combined checks below, use a checkout containing the companion changes:
+
+- Desktop replay, bridge, AI and Core terminal-error tests: #126.
+- Core report recovery: #127. Core assignment controls, live skill and server flag: #128.
+- App dashboard unit and Playwright tests: #130 with #127 and #128 for report attribution and the flag.
+
+Run each command from the indicated directory.
 
 | Directory | Command |
 | --- | --- |

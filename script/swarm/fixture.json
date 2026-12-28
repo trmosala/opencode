@@ -43,6 +43,7 @@
               "type": "tool",
               "id": "call-1",
               "name": "read",
+              "returned": { "start": 1, "end": 100 },
               "state": {
                 "status": "completed",
                 "input": {
@@ -92,7 +93,7 @@
                   "path": "src/missing.ts"
                 },
                 "error": {
-                  "type": "NotFound",
+                  "type": "permission.rejected",
                   "message": "[redacted]"
                 }
               },
@@ -155,6 +156,7 @@
             {
               "type": "tool",
               "id": "call-4",
+              "returned": { "start": 50, "end": 149 },
               "name": "read",
               "state": {
                 "status": "completed",
@@ -206,7 +208,7 @@
                   "path": "src/missing.ts"
                 },
                 "error": {
-                  "type": "NotFound",
+                  "type": "permission.rejected",
                   "message": "[redacted]"
                 }
               },
@@ -247,6 +249,7 @@
               "type": "tool",
               "id": "call-7",
               "name": "read",
+              "returned": { "start": 1, "end": 100 },
               "state": {
                 "status": "completed",
                 "input": {
@@ -269,6 +272,7 @@
               "type": "tool",
               "id": "call-8",
               "name": "read",
+              "returned": { "start": 1, "end": 12 },
               "state": {
                 "status": "completed",
                 "input": {

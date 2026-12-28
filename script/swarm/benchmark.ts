@@ -28,6 +28,7 @@ function tool(id: string, name: string, path: string, error?: string) {
     type: "tool",
     id,
     name,
+    returned: name === "read" && !error ? { start: 1, end: 10 } : undefined,
     state: error ? { status: "error", input, error: { type: error } } : { status: "completed", input },
   }
 }

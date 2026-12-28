@@ -52,11 +52,11 @@ EOF
   {"id":"w-explore","assignment":{"id":"explore-auth","route":"explore","budget":{"toolCalls":10}},
    "report":{"status":"complete"},"labels":{"c1":"evidence"},
    "messages":[{"type":"assistant","agent":"explore","content":[{"type":"tool","id":"c1","name":"read",
-     "state":{"status":"completed","input":{"path":"src/auth/token.ts","offset":1,"limit":80}}}]}]},
+     "returned":{"start":1,"end":80},"state":{"status":"completed","input":{"path":"src/auth/token.ts","offset":1,"limit":80}}}]}]},
   {"id":"w-review","assignment":{"id":"verify-claim","route":"review","budget":{"toolCalls":5}},
    "report":{"status":"complete"},"labels":{"c2":"verification"},
    "messages":[{"type":"assistant","agent":"review","content":[{"type":"tool","id":"c2","name":"read",
-     "state":{"status":"completed","input":{"path":"src/auth/token.ts","offset":40,"limit":20}}}]}]}
+     "returned":{"start":40,"end":59},"state":{"status":"completed","input":{"path":"src/auth/token.ts","offset":40,"limit":20}}}]}]}
 ]}
 EOF
 ```
