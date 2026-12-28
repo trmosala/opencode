@@ -35,6 +35,74 @@ afterEach(() => {
 })
 
 describe("WPP conversation ownership", () => {
+  test("ten V2 children sharing cache affinity keep independent WPP threads across follow-ups", async () => {
+    const calls = []
+    const bridge = {
+      hasSession: () => true,
+      run: async (prompt, options) => {
+        calls.push({ options, messages: JSON.parse(prompt).messages })
+        return bridgeRun("findings")
+      },
+    }
+    const children = Array.from({ length: 10 }, (_, i) => `child-${i}`)
+    const send = (id, ...messages) =>
+      handleChatCompletions(
+        {
+          headers: {
+            ...IDENTITY,
+            "x-opencode-session-id": id,
+            "x-parent-session-id": "parent",
+            "x-opencode-session": "parent",
+            "x-session-id": "parent",
+            "x-session-affinity": "parent",
+          },
+        },
+        fakeResponse(),
+        { ...body(...messages), model: "CM_Opus5.5-Medium" },
+        { bridge },
+      )
+    try {
+      await withNoRunLogs(async () => {
+        await Promise.all(children.map((id) => send(id, user(id))))
+        await Promise.all(children.map((id) => send(id, user(id), assistant("findings"), user("Conclude now"))))
+      })
+      const keys = new Set(calls.map((call) => call.options.sessionKey))
+      expect(keys.size).toBe(10)
+      expect(calls.every((call) => call.options.subagent)).toBe(true)
+      for (const key of keys) {
+        const turns = calls.filter((call) => call.options.sessionKey === key)
+        expect(turns.map((turn) => turn.options.continueThread)).toEqual([false, true])
+        expect(turns[1].messages).toEqual([user("Conclude now")])
+      }
+    } finally {
+      calls.forEach((call) => resetThread(call.options.sessionKey))
+    }
+  })
+
+  test.each([
+    [{ "x-parent-session-id": "parent" }, { model: "CM_Unlisted" }],
+    [{ "x-opencode-parent-session-id": "parent" }, { model: "CM_Unlisted" }],
+    [{ "x-opencode-parent-session-id": "parent" }, { model: "CM_Opus 5 - High" }],
+    [{ "x-parent-session-id": "parent" }, { model: "CM_Opus5.5-XHigh", o1_code_model: "CM_Unlisted" }],
+    [{ "x-parent-session-id": "parent" }, { model: "CM_Opus5.5-XHigh", o1_code_model: "CM_Opus5.5-Medium" }],
+    [{ "x-opencode-session-id": "primary" }, { model: "CM_Unlisted" }],
+    [{ "x-opencode-session-id": "primary" }, { model: "CM_Opus5.5-XHigh", o1_code_model: "CM_Opus5.5-Medium" }],
+  ])("rejects unknown or conflicting session routes before sending a prompt: %j %j", async (headers, route) => {
+    const calls = []
+    const bridge = {
+      hasSession: () => false,
+      run: async (_prompt, options) => {
+        calls.push(options.model)
+        return bridgeRun("done")
+      },
+    }
+    await expect(
+      withNoRunLogs(() =>
+        handleChatCompletions({ headers }, fakeResponse(), { ...body(user("hello")), ...route }, { bridge }),
+      ),
+    ).rejects.toMatchObject({ statusCode: 400, type: "invalid_model" })
+    expect(calls).toHaveLength(0)
+  })
   test("a late response cannot recreate a retired tab's mirror", async () => {
     let alive = true
     commitThread(KEY, body(user("hello")), assistant("previous"))
@@ -603,6 +671,151 @@ describe("shouldRetryFreshReplay", () => {
 })
 
 describe("required tool-call recovery", () => {
+  test.each([
+    "Please conclude now using findings so far; no more tools.",
+    "Please conclude now using evidence already gathered, no more tool calls.",
+    "Please conclude now with your strongest visual findings from M0 evidence already seen, no further tools.",
+    "Please conclude now with M0 evidence already gathered, no more tools.",
+    "Please conclude now, no more tools.",
+    "Please conclude now, no tools needed.",
+    "Please conclude now from material already gathered; no more tools.",
+  ])("delivers a resumed specialist report once: %s", async (prompt) => {
+    const response = fakeResponse()
+    const calls = []
+    const bridge = {
+      hasSession: () => false,
+      run: async (request) => {
+        calls.push(JSON.parse(request).mode)
+        return bridgeRun(`Evidence collected: 3 findings.\n${CM_TASK_COMPLETE_PROTOCOL}`)
+      },
+    }
+    const request = toolBody(
+      user("Use local tools to review this project."),
+      {
+        role: "assistant",
+        content: null,
+        tool_calls: [{ id: "a", type: "function", function: { name: "bash", arguments: "{}" } }],
+      },
+      { role: "tool", tool_call_id: "a", content: "3 findings" },
+      user(prompt),
+    )
+    await withNoRunLogs(() => handleChatCompletions({ headers: {} }, response, request, { bridge }))
+    expect(calls).toEqual(["fresh"])
+    expect(response.statusCode).toBe(200)
+    expect(JSON.parse(response.body).choices[0].message.content).toBe("Evidence collected: 3 findings.")
+  })
+
+  test.each([
+    ["Do not use any tools.", false],
+    ["Stop using tools and report.", false],
+    ["No more research or work across multiple tool calls.", false],
+    ["Do not search and use tools again.", false],
+    ["Return findings using the tool results above.", false],
+    ["Use the tools available to you.", true],
+    ["Please use the code search tool.", true],
+    ["Use `read` and `grep` tools to check the files.", true],
+    ["Use the existing findings, then call a local tool to verify the result.", true],
+    ["Don't use the local tools; report only.", false],
+    ["Summarise the previous tool results using the tool output already supplied.", false],
+    ["How do I use the repository tools?", false],
+    ["Explain how to use a tool.", false],
+    ['Explain the example "use the tools now".', false],
+    ["Document this example: `use the tools`.", false],
+    ["Use the read tool, but do not use shell tools.", true],
+    ["Don't use network tools. Use the local tools instead.", true],
+    ["Continue working across multiple tool calls.", true],
+    ["You must call the search tool before answering.", true],
+    ["Use the tools again.", true],
+    ["Use the grep tool to inspect the files.", true],
+    ["- Use the local tools to verify these claims.", true],
+    ["You must use a tool before reporting.", true],
+    ["Summarise what you found with the tools. Do not investigate further.", false],
+    ["Report on the evidence collected using local tools.", false],
+    ["Return the result of using the shell tool earlier.", false],
+    ["I'm done with the tools. Report only.", false],
+    ["Use the tool calls already made to prepare the report.", false],
+    ["Don't use web tools and please use local tools.", true],
+    ["Don't search and use tools.", false],
+    ["I want you to use tools to inspect the code.", true],
+  ])("distinguishes an action from a reference: %s", (prompt, required) => {
+    const answer = bridgeRun(`Done.\n${CM_TASK_COMPLETE_PROTOCOL}`)
+    expect(shouldRecoverMissingRequiredToolCall(toolBody(user(prompt)), answer)).toBe(required)
+  })
+
+  test.each([
+    ["none", "Use the local tools.", false],
+    ["required", "Please conclude now, no more tools.", true],
+    [{ type: "function", function: { name: "bash" } }, "Summarise the results.", true],
+  ])("respects structured tool choice %j", (tool_choice, prompt, required) => {
+    const request = { ...toolBody(user(prompt)), tool_choice }
+    expect(shouldRecoverMissingRequiredToolCall(request, bridgeRun("Done."))).toBe(required)
+  })
+
+  test("delivers plain text on a step-limit request without advertising cached tool definitions", async () => {
+    const response = fakeResponse()
+    const prompts = []
+    const bridge = {
+      hasSession: () => false,
+      run: async (prompt) => {
+        prompts.push(JSON.parse(prompt))
+        return bridgeRun("The check is still pending.")
+      },
+    }
+    const request = { ...toolBody(user("Use local tools."), assistant("Step limit reached.")), tool_choice: "none" }
+    await withNoRunLogs(() => handleChatCompletions({ headers: {} }, response, request, { bridge }))
+    expect(prompts.map((prompt) => prompt.tools)).toEqual([[]])
+    expect(JSON.parse(response.body).choices[0].message.content).toBe("The check is still pending.")
+  })
+
+  test.each([
+    { stream: false, tool_choice: "none" },
+    { stream: true, tool_choice: { type: "function", function: { name: "read" } } },
+  ])("never forwards a call prohibited by $tool_choice", async ({ stream, tool_choice }) => {
+    const response = fakeResponse()
+    const request = { ...toolBody(user("Check the result.")), stream, tool_choice }
+    request.tools.push({ type: "function", function: { name: "read", parameters: { type: "object" } } })
+    const prompts = []
+    const bridge = {
+      hasSession: () => false,
+      run: async (prompt) => {
+        prompts.push(JSON.parse(prompt).tools.map((tool) => tool.name))
+        return bridgeRun(
+          '<function_calls><invoke id="b" name="bash"><parameter name="command">ls</parameter></invoke></function_calls>',
+        )
+      },
+    }
+    await withNoRunLogs(() => handleChatCompletions({ headers: {} }, response, request, { bridge }))
+    expect(response.body).toContain("o1_code_tool_choice_violation")
+    expect(response.body).not.toContain('"tool_calls"')
+    expect(prompts).toEqual([tool_choice === "none" ? [] : ["read"]])
+    if (!stream) expect(response.headers["x-should-retry"]).toBe("false")
+  })
+
+  test.each(["required", { type: "function", function: { name: "bash" } }])(
+    "previous progress cannot satisfy the current structured choice %j",
+    (tool_choice) => {
+      const request = toolBody(user("Continue."), { role: "tool", tool_call_id: "a", content: "Done." })
+      const answer = bridgeRun(`Done.\n${CM_TASK_COMPLETE_PROTOCOL}`)
+      expect(shouldRecoverMissingRequiredToolCall({ ...request, tool_choice }, answer)).toBe(true)
+    },
+  )
+
+  test("rejects an unavailable named tool before any provider request", async () => {
+    const request = { ...toolBody(user("Check.")), tool_choice: { type: "function", function: { name: "read" } } }
+    const calls = []
+    const bridge = {
+      hasSession: () => false,
+      run: async (prompt) => {
+        calls.push(prompt)
+        return bridgeRun("Done.")
+      },
+    }
+    await expect(
+      withNoRunLogs(() => handleChatCompletions({ headers: {} }, fakeResponse(), request, { bridge })),
+    ).rejects.toMatchObject({ statusCode: 400, type: "invalid_request_error" })
+    expect(calls).toHaveLength(0)
+  })
+
   test("uses the request contract rather than the terminal prose", () => {
     const explicitPrompt = toolBody(user("Review the codebase with the available local tools."))
     const requiredChoice = { ...toolBody(user("inspect the workspace")), tool_choice: "required" }
@@ -951,6 +1164,94 @@ describe("required tool-call recovery", () => {
     }
   })
 
+  test.each([
+    { stream: false, counts: [1, 3], witnessedRequests: 4, unwitnessedRuns: 0 },
+    { stream: true, counts: [1, 3], witnessedRequests: 4, unwitnessedRuns: 0 },
+    { stream: false, counts: [0, 0], witnessedRequests: 0, unwitnessedRuns: 0 },
+    { stream: true, counts: [undefined, undefined], witnessedRequests: null, unwitnessedRuns: 2 },
+    { stream: false, counts: [2, undefined], witnessedRequests: 2, unwitnessedRuns: 1 },
+  ])(
+    "logs request evidence separately from retries: $counts (stream=$stream)",
+    async ({ stream, counts, witnessedRequests, unwitnessedRuns }) => {
+      const directory = await mkdtemp(join(tmpdir(), "wpp-recovery-"))
+      const previous = process.env.O1_CODE_PROXY_LOG_DIR
+      const enabled = process.env.O1_CODE_PROXY_LOGS
+      process.env.O1_CODE_PROXY_LOG_DIR = directory
+      process.env.O1_CODE_PROXY_LOGS = "1"
+      try {
+        const response = fakeResponse()
+        let attempts = 0
+        const bridge = {
+          hasSession: () => false,
+          run: async () => {
+            attempts++
+            if (attempts === 1) throw typedError("o1_code_recorder_not_armed")
+            return bridgeRun("No tool call.", { capture: { cdpRequestCount: counts[attempts - 2] } })
+          },
+        }
+        const request = { ...toolBody(user("Use local tools.")), stream }
+        await handleChatCompletions({ headers: {} }, response, request, { bridge })
+        expect(attempts).toBe(3)
+        const files = await readdir(directory)
+        expect(files).toHaveLength(1)
+        const log = await Bun.file(join(directory, files[0])).json()
+        expect(log.error.type).toBe("o1_code_required_tool_not_called")
+        expect(log.attempts).toEqual({
+          bridgeRuns: 3,
+          witnessedRequests,
+          unwitnessedRuns,
+          preSubmitRetries: 1,
+          toolRecoveries: 1,
+          completionRecoveries: 0,
+        })
+        if (!stream) expect(response.headers["x-should-retry"]).toBe("false")
+      } finally {
+        if (previous === undefined) delete process.env.O1_CODE_PROXY_LOG_DIR
+        else process.env.O1_CODE_PROXY_LOG_DIR = previous
+        if (enabled === undefined) delete process.env.O1_CODE_PROXY_LOGS
+        else process.env.O1_CODE_PROXY_LOGS = enabled
+        await rm(directory, { recursive: true, force: true })
+      }
+    },
+  )
+
+  test.each(["o1_code_submission_unverified", "o1_code_incomplete_tool_call", "o1_code_extension_timeout"])(
+    "tells HTTP clients not to retry an uncertain outcome: %s",
+    async (type) => {
+      const response = fakeResponse()
+      let attempts = 0
+      const bridge = {
+        hasSession: () => false,
+        run: async () => {
+          attempts++
+          throw typedError(type)
+        },
+      }
+      const request = { ...toolBody(user("Check the result.")), stream: false }
+      await withNoRunLogs(() => handleChatCompletions({ headers: {} }, response, request, { bridge }))
+      expect(attempts).toBe(1)
+      expect(JSON.parse(response.body).error.type).toBe(type)
+      expect(response.headers["x-should-retry"]).toBe("false")
+    },
+  )
+
+  test.each([false, true])("does not replay an ambiguous submission during recovery (stream=%s)", async (stream) => {
+    const response = fakeResponse()
+    let attempts = 0
+    const bridge = {
+      hasSession: () => false,
+      run: async () => {
+        attempts++
+        if (attempts === 2) throw typedError("o1_code_capture_failure")
+        return bridgeRun(`No action taken.\n${CM_TASK_COMPLETE_PROTOCOL}`)
+      },
+    }
+    const request = { ...toolBody(user("Use local tools.")), stream }
+    await withNoRunLogs(() => handleChatCompletions({ headers: {} }, response, request, { bridge }))
+    expect(attempts).toBe(2)
+    expect(response.body).toContain("o1_code_capture_failure")
+  })
+
   test("returns a typed error when the bounded replay also omits the required tool call", async () => {
     const response = fakeResponse()
     const bridge = {
@@ -997,7 +1298,7 @@ describe("incomplete task recovery", () => {
           { role: "tool", tool_call_id: "read-a", content: "Contents of a.md" },
         ),
         tools: [{ type: "function", function: { name: "read", parameters: { type: "object" } } }],
-        tool_choice: "required",
+        tool_choice: "auto",
       },
       content: "I reviewed both files.",
       turns: 2,
@@ -1159,6 +1460,26 @@ describe("incomplete task recovery", () => {
       { name: "bash", description: "run a command", parameters: { type: "object" } },
     ])
     expect(JSON.parse(response.body).choices[0].finish_reason).toBe("tool_calls")
+  })
+
+  test("revalidates the required tool on a completion repair without requesting another repair", async () => {
+    const response = fakeResponse()
+    const request = toolBody(user("Use the local tools to inspect this project."), {
+      role: "tool",
+      tool_call_id: "a",
+      content: "Findings.",
+    })
+    request.model = "CM_GPT6.2_Astra"
+    let calls = 0
+    const bridge = {
+      hasSession: () => false,
+      run: async () =>
+        bridgeRun(++calls === 1 ? "Findings." : `I will inspect the project now.\n${CM_TASK_COMPLETE_PROTOCOL}`),
+    }
+    await withNoRunLogs(() => handleChatCompletions({ headers: {} }, response, request, { bridge }))
+    expect(calls).toBe(2)
+    expect(response.statusCode).toBe(502)
+    expect(JSON.parse(response.body).error.type).toBe("o1_code_required_tool_not_called")
   })
 
   test("returns the deliberate task-incomplete error after two XML marker omissions", async () => {

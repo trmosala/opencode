@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test"
-import { decideCaptureVerdict, type CdpNetworkSummary } from "./capture-verdict"
+import { captureHealth, decideCaptureVerdict, type CdpNetworkSummary } from "./capture-verdict"
 
 const witness = (overrides: Partial<CdpNetworkSummary> = {}): CdpNetworkSummary => ({
   cdpRequestSeen: false,
@@ -10,6 +10,13 @@ const witness = (overrides: Partial<CdpNetworkSummary> = {}): CdpNetworkSummary 
   failureText: null,
   eventSourceMessages: 0,
   ...overrides,
+})
+
+test("capture health distinguishes an absent request count from a witnessed zero", () => {
+  for (const requestCount of [undefined, 0, 2]) {
+    const input = { responseSource: "network", witness: witness({ requestCount }) }
+    expect(captureHealth({ ...input, verdict: decideCaptureVerdict(input) }).cdpRequestCount).toBe(requestCount ?? null)
+  }
 })
 
 describe("decideCaptureVerdict", () => {
@@ -65,6 +72,7 @@ describe("decideCaptureVerdict", () => {
         url: "https://abc.lambda-url.eu-west-1.on.aws/",
       }),
     })
+
     expect(verdict.kind).toBe("recorder_parser_miss")
     expect(verdict.message).toContain("recorderSawRequest=false")
     expect(verdict.message).toContain("cdpTarget=worker")
@@ -88,6 +96,7 @@ describe("decideCaptureVerdict", () => {
         url: "https://ydrlzt42d3f4jnndx73jwk6x3q0lnrho.lambda-url.eu-west-1.on.aws/",
       }),
     })
+
     expect(verdict.kind).toBe("recorder_parser_miss")
     expect(verdict.message).toContain("recorderSawRequest=false")
     expect(verdict.message).toContain("cdpTarget=iframe")

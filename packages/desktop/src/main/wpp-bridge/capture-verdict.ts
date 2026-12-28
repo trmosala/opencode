@@ -83,6 +83,7 @@ export function decideCaptureVerdict(input: CaptureInput): CaptureVerdict {
 function captureDiagSuffix(input: CaptureInput): string {
   const w = input.witness
   const host = hostOf(w.url)
+
   const parts = [
     `recorderSawRequest=${input.pageRecorderRequestSeen === true}`,
     `cdpRequestSeen=${w.cdpRequestSeen}`,
@@ -95,19 +96,23 @@ function captureDiagSuffix(input: CaptureInput): string {
     host ? `host=${host}` : "",
     recorderMissHint(input),
   ].filter(Boolean)
+
   return ` [capture ${parts.join(" ")}]`
 }
 
 function recorderMissHint(input: CaptureInput): string {
   if (input.pageRecorderRequestSeen) return ""
   const target = input.witness.targetType
+
   if (target !== "iframe" && target !== "page") return ""
+
   // Covers inject/arm races and post-arm admission filter misses — not inject-only.
   return "cause=recorder_miss"
 }
 
 function hostOf(url: string | null | undefined): string {
   if (!url) return ""
+
   try {
     return new URL(url).hostname
   } catch {
@@ -131,7 +136,7 @@ export function captureHealth(input: {
     cdpFailed: input.witness.cdpFailed,
     failureText: input.witness.failureText,
     eventSourceMessages: input.witness.eventSourceMessages,
-    cdpRequestCount: input.witness.requestCount || 0,
+    cdpRequestCount: input.witness.requestCount ?? null,
     // Diagnostics that disambiguate recorder_parser_miss without verbose mode: which request
     // finished, whether its body was a stream, and which target kind issued it (a worker the page
     // recorder can't patch vs. a frame it can). See cdp-network-recorder.ts.
@@ -152,17 +157,11 @@ export function captureHealth(input: {
 export function captureFailureError(verdict: CaptureVerdict, capture: ReturnType<typeof captureHealth>) {
   if (verdict.accept) return null
 
-  const error = new Error(verdict.message) as Error & {
-    statusCode: number
-    type: string
-    kind: CaptureFailureKind
-    capture: ReturnType<typeof captureHealth>
-    diagnostics: { capture: ReturnType<typeof captureHealth> }
-  }
-  error.statusCode = 502
-  error.type = "o1_code_capture_failure"
-  error.kind = verdict.kind
-  error.capture = capture
-  error.diagnostics = { capture }
-  return error
+  return Object.assign(new Error(verdict.message), {
+    statusCode: 502,
+    type: "o1_code_capture_failure",
+    kind: verdict.kind,
+    capture,
+    diagnostics: { capture },
+  })
 }
