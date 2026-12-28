@@ -27,6 +27,7 @@ import { SessionRunner } from "@opencode/core/session/runner/index"
 import { SessionProjector } from "@opencode/core/session/projector"
 import { SessionMessageTable, SessionTable } from "@opencode/core/session/sql"
 import { SessionStore } from "@opencode/core/session/store"
+import { SubagentCompletion } from "@opencode/core/session/subagent-completion"
 import { LayerNode } from "@opencode/util/effect/layer-node"
 import { Cause, Context, DateTime, Deferred, Effect, Exit, Layer, Schema, Scope } from "effect"
 import { eq, sql } from "drizzle-orm"
@@ -70,7 +71,19 @@ describe("SubagentReport settlement", () => {
               "Investigation complete",
               "</background-result>",
             ].join("\n"),
-            metadata: { source: "subagent", childID: child, agent: "explore", state: "completed" },
+            metadata: {
+              source: "subagent",
+              childID: child,
+              agent: "explore",
+              state: "completed",
+              report: {
+                availability: "full",
+                messageID: `msg_seed_${child}_100`,
+                route: { agent: "build", model: { providerID: "provider", id: "model", variant: "high" } },
+                validity: "unknown",
+                verification: "unverified",
+              },
+            },
           },
           delivery: "steer",
         },
@@ -698,7 +711,7 @@ describe("SubagentReport outbox", () => {
     }),
   )
 
-  it.effect("acknowledges a parent deleted before or after commit without crashing", () =>
+  it.effect("discards pending notifications when either session is deleted before delivery", () =>
     Effect.gen(function* () {
       const database = yield* Database.Service
       const store = yield* SessionStore.Service
@@ -712,9 +725,9 @@ describe("SubagentReport outbox", () => {
         wake: () => Effect.void,
       })
 
-      for (const afterCommit of [false, true]) {
-        const parent = sessionID(`ses_deleted_parent_${afterCommit}`)
-        const child = sessionID(`ses_deleted_child_${afterCommit}`)
+      for (const deleted of ["parent-before", "parent-after", "child-after"]) {
+        const parent = sessionID(`ses_deleted_parent_${deleted}`)
+        const child = sessionID(`ses_deleted_child_${deleted}`)
         yield* seedSessions(database, [parent])
         yield* seedSessions(database, [child], { parent_id: parent, agent: "explore", title: "Deleted audit" })
         yield* seedAssistant(database, child, 100, "Deletion report")
@@ -733,12 +746,13 @@ describe("SubagentReport outbox", () => {
           run: Effect.never,
         })
         const settlement = yield* report.prepare(child, { type: "succeeded" })
-        if (!afterCommit) {
+        if (deleted === "parent-before") {
           yield* database.db.delete(SessionTable).where(eq(SessionTable.id, parent)).run().pipe(Effect.orDie)
         }
         yield* settlement.commit()
-        if (afterCommit) {
-          yield* database.db.delete(SessionTable).where(eq(SessionTable.id, parent)).run().pipe(Effect.orDie)
+        if (deleted !== "parent-before") {
+          const id = deleted === "child-after" ? child : parent
+          yield* database.db.delete(SessionTable).where(eq(SessionTable.id, id)).run().pipe(Effect.orDie)
         }
         yield* settlement.deliver
         expect(yield* jobs.pendingBackground).toEqual([])
@@ -792,6 +806,257 @@ describe("SubagentReport outbox", () => {
       ])
       const marker = (yield* jobs.pendingBackground)[0]
       if (marker) yield* jobs.completeBackground(marker.notificationID)
+    }),
+  )
+})
+
+describe("SubagentReport partial recovery", () => {
+  it.effect("keeps ten sibling reports distinct across duplicate delivery and four reporting follow-ups", () =>
+    Effect.gen(function* () {
+      const database = yield* Database.Service
+      const store = yield* SessionStore.Service
+      const jobs = yield* Job.Service
+      const inbox = yield* SessionInbox.Service
+      const parent = sessionID("ses_review_parent")
+      const children = Array.from({ length: 10 }, (_, i) => sessionID(`ses_review_child_${i}`))
+      const failed = children.slice(6)
+      yield* seedSessions(database, [parent])
+      yield* seedSessions(database, children, { parent_id: parent, agent: "explore" })
+      const report = SubagentReport.make({
+        store,
+        jobs,
+        inbox,
+        draining: Effect.succeed(new Set()),
+        wake: () => Effect.void,
+      })
+      for (const seq of [100, 200]) {
+        const round = seq === 100 ? children : failed
+        const settlements = yield* Effect.forEach(
+          round,
+          (child) =>
+            Effect.gen(function* () {
+              const partial = seq === 100 && failed.includes(child)
+              yield* seedAssistant(database, child, seq, `Finding ${child}:${seq}`, partial ? "failed" : "completed")
+              yield* store.claim(child)
+              report.started(child, { startedSeq: seq - 50 })
+              const settlement = yield* report.prepare(
+                child,
+                partial ? { type: "failed", error: { message: "Report interrupted" } } : { type: "succeeded" },
+              )
+              yield* settlement.commit()
+              return settlement
+            }),
+          { concurrency: 3 },
+        )
+        expect(yield* jobs.pendingBackground).toHaveLength(round.length)
+        yield* Effect.forEach(settlements.toReversed(), (item) => item.deliver, { concurrency: 3 })
+        yield* Effect.forEach(settlements, (item) => item.deliver, { concurrency: 3 })
+        expect(yield* jobs.pendingBackground).toEqual([])
+        const notices = yield* SessionInbox.list(database.db, parent)
+        expect(notices).toHaveLength(seq === 100 ? 10 : 14)
+        for (const child of round) {
+          const partial = seq === 100 && failed.includes(child)
+          const matches = notices.filter((item) => text(item).includes(`Finding ${child}:${seq}`))
+          expect(matches).toHaveLength(1)
+          expect(matches[0]).toMatchObject({
+            payload: {
+              metadata: {
+                childID: child,
+                state: partial ? "error" : "completed",
+                report: {
+                  availability: partial ? "partial" : "full",
+                  messageID: `msg_seed_${child}_${seq}`,
+                  validity: partial ? "incomplete" : "unknown",
+                  verification: "unverified",
+                  route: { agent: "build", model: { providerID: "provider", id: "model", variant: "high" } },
+                },
+              },
+            },
+          })
+          expect(text(matches[0])).not.toContain("Hidden draft")
+          if (seq === 200) expect(text(matches[0])).not.toContain(":100")
+        }
+      }
+      expect(Object.values(yield* claims(database)).some(Boolean)).toBe(false)
+    }),
+  )
+
+  it.effect(
+    "keeps a failed child's error status with bounded current-round text, durable before idempotent delivery",
+    () =>
+      Effect.gen(function* () {
+        const database = yield* Database.Service
+        const store = yield* SessionStore.Service
+        const jobs = yield* Job.Service
+        const inbox = yield* SessionInbox.Service
+        const parent = sessionID("ses_partial_parent")
+        const child = sessionID("ses_partial_child")
+        yield* seedSessions(database, [parent])
+        yield* seedSessions(database, [child], { parent_id: parent, agent: "explore", title: "Partial audit" })
+        yield* seedAssistant(database, child, 100, "Earlier round answer")
+        yield* seedAssistant(database, child, 180, "Superseded progress")
+        yield* seedAssistant(database, child, 200, `Current findings ${"x".repeat(5000)}`, "failed")
+        expect((yield* store.lastAssistantAfter({ sessionID: child, afterSeq: 150 }))?.id).toBe(
+          SessionMessage.ID.make(`msg_seed_${child}_180`),
+        )
+        yield* store.claim(child)
+        const report = SubagentReport.make({
+          store,
+          jobs,
+          inbox,
+          draining: Effect.succeed(new Set()),
+          wake: () => Effect.void,
+        })
+        report.started(child, { startedSeq: 150 })
+        const settlement = yield* report.prepare(child, { type: "failed", error: { message: "Disconnected" } })
+        yield* settlement.commit()
+
+        // Durable before delivery: a crash or delivery failure here replays this body from the outbox row on restart.
+        const rows = yield* database.db.select().from(JobTable).all().pipe(Effect.orDie)
+        expect(rows).toHaveLength(1)
+        expect(rows[0]).toMatchObject({ status: "error", output: null })
+        const body = rows[0]?.error ?? ""
+        expect(body.startsWith("Disconnected\n\nPartial output before the subagent stopped (unverified;")).toBe(true)
+        expect(body).toContain(`message msg_seed_${child}_200`)
+        expect(body).toContain(`read session ${child}`)
+        expect(body).toContain("Current findings")
+        expect(body).not.toContain("Earlier round answer")
+        expect(body).not.toContain("Hidden draft")
+        expect(body).not.toContain("Superseded progress")
+        expect(body.length).toBeLessThan(SubagentCompletion.PARTIAL_MAX_CHARS + 300)
+        expect(rows[0]?.recovery).toMatchObject({
+          report: {
+            availability: "partial",
+            messageID: `msg_seed_${child}_200`,
+            route: { agent: "build", model: { providerID: "provider", id: "model", variant: "high" } },
+          },
+        })
+
+        yield* settlement.deliver
+        // A repeated delivery of the same report admits nothing new.
+        yield* settlement.deliver
+        const reports = yield* SessionInbox.list(database.db, parent)
+        expect(reports).toHaveLength(1)
+        expect(text(reports[0])).toContain('state="error"')
+        expect(text(reports[0])).toContain("Current findings")
+        expect(yield* jobs.pendingBackground).toEqual([])
+      }),
+  )
+
+  it.effect("delivers a no-text notice for a successful whitespace-only response", () =>
+    Effect.gen(function* () {
+      const database = yield* Database.Service
+      const store = yield* SessionStore.Service
+      const jobs = yield* Job.Service
+      const inbox = yield* SessionInbox.Service
+      const parent = sessionID("ses_blank_parent")
+      const child = sessionID("ses_blank_child")
+      yield* seedSessions(database, [parent])
+      yield* seedSessions(database, [child], { parent_id: parent })
+      yield* seedAssistant(database, child, 100, "Earlier result")
+      yield* seedAssistant(database, child, 200, " \n\t ")
+      const report = SubagentReport.make({
+        store,
+        jobs,
+        inbox,
+        draining: Effect.succeed(new Set()),
+        wake: () => Effect.void,
+      })
+      report.started(child, { startedSeq: 150 })
+      const settlement = yield* report.prepare(child, { type: "succeeded" })
+      yield* settlement.commit()
+      yield* settlement.deliver
+      const [notice] = yield* SessionInbox.list(database.db, parent)
+      expect(text(notice)).toContain("Subagent completed without a text response.")
+      expect(text(notice)).not.toContain("Earlier result")
+      expect(notice).toMatchObject({
+        payload: { metadata: { state: "completed", report: { availability: "none" } } },
+      })
+    }),
+  )
+
+  it.effect("reports unfinished visible work across a page of empty messages when cancelled", () =>
+    Effect.gen(function* () {
+      const database = yield* Database.Service
+      const store = yield* SessionStore.Service
+      const jobs = yield* Job.Service
+      const inbox = yield* SessionInbox.Service
+      const parent = sessionID("ses_interrupted_parent")
+      const child = sessionID("ses_interrupted_child")
+      yield* seedSessions(database, [parent])
+      yield* seedSessions(database, [child], { parent_id: parent })
+      yield* seedAssistant(database, child, 200, "Work in progress", "unfinished")
+      for (let seq = 201; seq <= 220; seq++) yield* seedAssistant(database, child, seq, "  ")
+      const report = SubagentReport.make({
+        store,
+        jobs,
+        inbox,
+        draining: Effect.succeed(new Set()),
+        wake: () => Effect.void,
+      })
+      report.started(child, { startedSeq: 150 })
+      const settlement = yield* report.prepare(child, { type: "interrupted", reason: "user" })
+      yield* settlement.commit()
+      yield* settlement.deliver
+      const [notice] = yield* SessionInbox.list(database.db, parent)
+      expect(text(notice)).toContain("Work in progress")
+      expect(text(notice)).not.toContain("Hidden draft")
+      expect(notice).toMatchObject({
+        payload: {
+          metadata: {
+            state: "cancelled",
+            report: {
+              availability: "partial",
+              messageID: `msg_seed_${child}_200`,
+              route: { agent: "build", model: { providerID: "provider", id: "model", variant: "high" } },
+              validity: "incomplete",
+              verification: "unverified",
+            },
+          },
+        },
+      })
+    }),
+  )
+
+  it.effect("reports a cancellation without an excerpt when no start boundary or current-round text exists", () =>
+    Effect.gen(function* () {
+      const database = yield* Database.Service
+      const store = yield* SessionStore.Service
+      const jobs = yield* Job.Service
+      const inbox = yield* SessionInbox.Service
+      const parent = sessionID("ses_partial_cancel_parent")
+      const child = sessionID("ses_partial_cancel_child")
+      yield* seedSessions(database, [parent])
+      yield* seedSessions(database, [child], { parent_id: parent, agent: "explore", title: "Cancelled audit" })
+      yield* seedAssistant(database, child, 150, "Prior round only", "failed")
+      yield* seedAssistant(database, child, 151, "", "unfinished")
+      const report = SubagentReport.make({
+        store,
+        jobs,
+        inbox,
+        draining: Effect.succeed(new Set()),
+        wake: () => Effect.void,
+      })
+
+      // A creation-tick cancel has no boundary: any persisted text may belong to an earlier round.
+      const unbounded = yield* report.prepare(child, { type: "interrupted", reason: "user" })
+      yield* unbounded.commit()
+      yield* unbounded.deliver
+      report.started(child, { startedSeq: 150 })
+      const bounded = yield* report.prepare(child, { type: "interrupted", reason: "user" })
+      yield* bounded.commit()
+      yield* bounded.deliver
+
+      const reports = yield* SessionInbox.list(database.db, parent)
+      expect(reports).toHaveLength(2)
+      for (const item of reports) {
+        expect(text(item)).toContain('state="cancelled"')
+        expect(text(item)).toContain("Subagent cancelled")
+        expect(text(item)).not.toContain("Prior round only")
+        expect(text(item)).not.toContain("Hidden draft")
+        expect(text(item)).not.toContain("Partial output")
+        expect(item).toMatchObject({ payload: { metadata: { report: { availability: "none" } } } })
+      }
     }),
   )
 })
@@ -885,7 +1150,13 @@ function seedSessions(
 
 const encodeMessage = Schema.encodeSync(SessionMessage.Info)
 
-function seedAssistant(database: Database.Service["Service"], sessionID: SessionID, seq: number, text: string) {
+function seedAssistant(
+  database: Database.Service["Service"],
+  sessionID: SessionID,
+  seq: number,
+  text: string,
+  state: "completed" | "failed" | "unfinished" = "completed",
+) {
   const id = SessionMessage.ID.make(`msg_seed_${sessionID}_${seq}`)
   const {
     id: _,
@@ -896,9 +1167,24 @@ function seedAssistant(database: Database.Service["Service"], sessionID: Session
       id,
       type: "assistant",
       agent: Agent.ID.make("build"),
-      model: { id: Model.ID.make("model"), providerID: Provider.ID.make("provider") },
-      content: [SessionMessage.AssistantText.make({ type: "text", text })],
-      time: { created: DateTime.makeUnsafe(0), completed: DateTime.makeUnsafe(1) },
+      model: {
+        id: Model.ID.make("model"),
+        providerID: Provider.ID.make("provider"),
+        variant: Model.VariantID.make("high"),
+      },
+      content: [
+        SessionMessage.AssistantText.make({ type: "text", text }),
+        ...(state === "completed"
+          ? []
+          : [SessionMessage.AssistantReasoning.make({ type: "reasoning", text: "Hidden draft" })]),
+      ],
+      ...(state === "failed"
+        ? { finish: "error" as const, error: { type: "provider.unknown" as const, message: "Stream dropped" } }
+        : {}),
+      time: {
+        created: DateTime.makeUnsafe(0),
+        ...(state === "unfinished" ? {} : { completed: DateTime.makeUnsafe(1) }),
+      },
     }),
   )
   return database.db

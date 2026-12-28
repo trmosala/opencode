@@ -1,5 +1,5 @@
 import { describe, expect } from "bun:test"
-import { asc, eq } from "drizzle-orm"
+import { asc, eq, sql } from "drizzle-orm"
 import { Effect } from "effect"
 import { Bus } from "@opencode/core/bus"
 import { Config } from "@opencode/core/config"
@@ -517,6 +517,51 @@ describe("SessionStore", () => {
         id: SessionMessage.ID.make("msg_target"),
         content: [{ type: "text", text: "older answer" }],
       })
+    }),
+  )
+
+  it.effect("recovery stops at a new user assignment delivered during the same execution", () =>
+    Effect.gen(function* () {
+      const sessionID = Session.ID.make("ses_steered_report")
+      yield* seedSessions([{ id: sessionID, updated: 0 }])
+      const database = yield* Database.Service
+      const store = yield* SessionStore.Service
+      yield* insertAssistant({ sessionID, id: "msg_old_answer", seq: 6, text: "Previous findings", completed: true })
+      yield* database.db
+        .insert(SessionMessageTable)
+        .values({
+          id: SessionMessage.ID.make("msg_new_assignment"),
+          session_id: sessionID,
+          seq: 7,
+          type: "user",
+          time_created: 7,
+          time_updated: 7,
+          data: { text: "Investigate another issue", time: { created: 7 } },
+        })
+        .run()
+      expect(yield* store.lastAssistantAfter({ sessionID, afterSeq: 5 })).toBeUndefined()
+      yield* insertAssistant({ sessionID, id: "msg_empty", seq: 8, text: " ", error: true, completed: true })
+      expect(yield* store.lastAssistantAfter({ sessionID, afterSeq: 5, mode: "recovery" })).toBeUndefined()
+    }),
+  )
+
+  it.effect("a malformed neighboring row cannot discard recoverable findings or expose an earlier turn", () =>
+    Effect.gen(function* () {
+      const sessionID = Session.ID.make("ses_report_decode")
+      yield* seedSessions([{ id: sessionID, updated: 0 }])
+      const database = yield* Database.Service
+      const store = yield* SessionStore.Service
+      yield* insertAssistant({ sessionID, id: "msg_prior", seq: 4, text: "stale", completed: true })
+      yield* insertAssistant({ sessionID, id: "msg_valid", seq: 6, text: "recoverable" })
+      yield* insertAssistant({ sessionID, id: "msg_invalid", seq: 7, text: "broken" })
+      yield* database.db.run(sql`UPDATE session_message SET data = '{}' WHERE id = 'msg_invalid'`)
+      yield* insertAssistant({ sessionID, id: "msg_bad_part", seq: 8, text: "damaged" })
+      yield* database.db.run(sql`UPDATE session_part SET data = '{"type":"tool"}' WHERE message_id = 'msg_bad_part'`)
+      expect(yield* store.lastAssistantAfter({ sessionID, afterSeq: 5, mode: "recovery" })).toMatchObject({
+        id: SessionMessage.ID.make("msg_valid"),
+        content: [{ type: "text", text: "recoverable" }],
+      })
+      expect(yield* store.lastAssistantAfter({ sessionID, afterSeq: 6, mode: "recovery" })).toBeUndefined()
     }),
   )
 

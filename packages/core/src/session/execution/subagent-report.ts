@@ -59,17 +59,47 @@ export const make = (deps: Deps) => {
     outcome: Exclude<Outcome, { readonly type: "interrupted"; readonly reason: "shutdown" }>,
     startedSeq: number | undefined,
     mode: "background" | "none",
-  ): Effect.fn.Return<{ readonly status: Exclude<Job.Status, "running">; readonly body: string } | undefined> {
-    if (outcome.type === "failed") return { status: "error", body: outcome.error.message }
-    if (outcome.type === "interrupted") return { status: "cancelled", body: "Subagent cancelled" }
+  ): Effect.fn.Return<
+    | {
+        readonly status: Exclude<Job.Status, "running">
+        readonly body: string
+        readonly report: NonNullable<Job.SubagentOutboxReport["recovery"]["report"]>
+      }
+    | undefined
+  > {
+    const none = { availability: "none" } as const
+    if (outcome.type !== "succeeded") {
+      const status = outcome.type === "failed" ? "error" : "cancelled"
+      const reason = outcome.type === "failed" ? outcome.error.message : "Subagent cancelled"
+      // Without this period's start boundary an excerpt could come from an earlier round.
+      if (startedSeq === undefined) return { status, body: reason, report: none }
+      const visible = yield* deps.store
+        .lastAssistantAfter({ sessionID, afterSeq: startedSeq, mode: "recovery" })
+        .pipe(Effect.orElseSucceed(() => undefined))
+      return {
+        status,
+        body: SubagentCompletion.partial(reason, sessionID, visible),
+        report: visible
+          ? { availability: "partial", messageID: visible.id, route: { agent: visible.agent, model: visible.model } }
+          : none,
+      }
+    }
     // A corrupt message row must not abort the release or skip the outbox row.
     const assistant = yield* deps.store.lastAssistantAfter({ sessionID, afterSeq: startedSeq }).pipe(Effect.result)
-    if (Result.isFailure(assistant)) return { status: "error", body: assistant.failure.message }
+    if (Result.isFailure(assistant)) return { status: "error", body: assistant.failure.message, report: none }
     if (assistant.success !== undefined) {
-      return { status: "completed", body: SubagentCompletion.text(assistant.success) }
+      const message = assistant.success
+      const visible = message.content.some((part) => part.type === "text" && part.text.trim().length > 0)
+      return {
+        status: "completed",
+        body: visible ? SubagentCompletion.text(message) : SubagentCompletion.NO_TEXT,
+        report: visible
+          ? { availability: "full", messageID: message.id, route: { agent: message.agent, model: message.model } }
+          : none,
+      }
     }
     // An empty wake or control-only period has no result to report unless a Job promised one.
-    if (mode === "background") return { status: "completed", body: SubagentCompletion.NO_TEXT }
+    if (mode === "background") return { status: "completed", body: SubagentCompletion.NO_TEXT, report: none }
     return undefined
   })
 
@@ -89,7 +119,10 @@ export const make = (deps: Deps) => {
 
   const deliverReport = Effect.fnUntraced(function* (report: Job.SubagentOutboxReport) {
     const parentID = report.recovery.parentSessionID
+    // Match restart delivery. A saved report no longer belongs in the inbox after the child is deleted.
+    const child = yield* deps.store.get(report.recovery.childSessionID)
     if (
+      child?.parentID !== parentID ||
       !(yield* deps.store.get(parentID)) ||
       CodeModeAgents.isStopping(report.recovery.childSessionID) ||
       (yield* hasInactiveWorkerAncestor(parentID))
@@ -178,7 +211,6 @@ export const make = (deps: Deps) => {
     const commit = () =>
       Effect.gen(function* () {
         box.postCommit = { type: "none" }
-        yield* deps.store.release(sessionID, period?.startedSeq)
         const child = yield* deps.store.get(sessionID)
         const parent = child?.parentID ? yield* deps.store.get(child.parentID) : undefined
         if (
@@ -207,14 +239,17 @@ export const make = (deps: Deps) => {
               }
         const report: Job.SubagentOutboxReport = {
           notificationID: jobState.mode === "background" ? jobState.notificationID : SessionMessage.ID.create(),
-          recovery: { ...recovery, outstanding: running },
+          recovery: { ...recovery, report: resolved.report, outstanding: running },
           status: resolved.status,
           ...(resolved.status === "completed" ? { output: resolved.body } : { error: resolved.body }),
           ...(jobState.mode === "background" ? { startedAt: jobState.startedAt } : {}),
         }
         yield* deps.jobs.recordSubagentReport(report)
         box.postCommit = { type: "deliver", report }
-      })
+      }).pipe(
+        // Resolve the report while the claim still identifies a resumed turn.
+        Effect.tap(() => deps.store.release(sessionID, period?.startedSeq)),
+      )
 
     const deliver = Effect.uninterruptible(
       Effect.suspend(() => {

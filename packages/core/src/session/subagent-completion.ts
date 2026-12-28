@@ -33,6 +33,31 @@ export function text(message: SessionMessage.Info | undefined) {
   )
 }
 
+/** Upper bound on the partial excerpt a failed or stopped child's report carries to its parent. */
+export const PARTIAL_MAX_CHARS = 2000
+
+/**
+ * `reason` followed by the visible text the child persisted in this period before it failed or stopped. Only text
+ * parts are used, so reasoning never reaches the parent. The excerpt is labelled unverified and names the message and
+ * child session that hold the full transcript.
+ */
+export function partial(
+  reason: string,
+  childSessionID: SessionSchema.ID,
+  message: SessionMessage.Assistant | undefined,
+): string {
+  const visible = (message?.content ?? [])
+    .flatMap((part) => (part.type === "text" && part.text.trim().length > 0 ? [part.text.trim()] : []))
+    .join("\n\n")
+  if (!message || visible.length === 0) return reason
+  return [
+    reason,
+    "",
+    `Partial output before the subagent stopped (unverified; excerpt of message ${message.id}, read session ${childSessionID} for the full transcript):`,
+    truncate(visible, PARTIAL_MAX_CHARS),
+  ].join("\n")
+}
+
 /** `value` on one line, with runs of whitespace collapsed. */
 export const clean = (value: string) => value.replace(/\s+/g, " ").trim()
 
@@ -89,7 +114,21 @@ export const deliver = Effect.fnUntraced(function* <E>(
       `kind="subagent" sessionID="${recovery.childSessionID}" state="${state}" description="${recovery.description}"`,
       formatted,
     ),
-    metadata: { source: "subagent", childID: recovery.childSessionID, agent: recovery.agent, state: input.status },
+    metadata: {
+      source: "subagent",
+      childID: recovery.childSessionID,
+      agent: recovery.agent,
+      state: input.status,
+      ...(recovery.report
+        ? {
+            report: {
+              ...recovery.report,
+              validity: recovery.report.availability === "partial" ? "incomplete" : "unknown",
+              verification: "unverified",
+            },
+          }
+        : {}),
+    },
   })
   if (input.notificationID) yield* jobs.completeBackground(input.notificationID, recovery.parentSessionID)
 })

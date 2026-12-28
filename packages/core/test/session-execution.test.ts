@@ -45,7 +45,7 @@ import { Global } from "@opencode/util/global"
 import { location } from "./fixture/location"
 import { tmpdirScoped } from "./fixture/tmpdir"
 import { Agent } from "@opencode/core/agent"
-import { ID } from "@opencode/core/model"
+import { ID, VariantID } from "@opencode/core/model"
 import { Provider } from "@opencode/core/provider"
 import { daemonShells } from "./fixture/shell-daemon"
 import { Cause, Context, Deferred, Effect, Exit, Fiber, Layer, Logger, Schedule, Schema, Scope, Stream } from "effect"
@@ -121,6 +121,72 @@ describe("SessionExecution lifecycle", () => {
       yield* restart.resumeSuspendedSessions
       expect(drained).toEqual([child])
       expect(yield* claims(database)).toEqual({ [parent]: false, [child]: false, [idle]: false })
+    }),
+  )
+
+  it.effect("a failed resume recovers only the interrupted turn's persisted findings", () =>
+    Effect.gen(function* () {
+      const database = yield* Database.Service
+      const store = yield* SessionStore.Service
+      const bus = yield* Bus.Service
+      const parent = Session.ID.make("ses_resume_report_parent")
+      const child = Session.ID.make("ses_resume_report_child")
+      yield* seedSessions(database, [parent])
+      yield* seedSessions(database, [child], { parent_id: parent })
+      yield* seedInbox(database, child, ["steer"])
+      yield* SessionInbox.promote(database.db, bus, child, "steer")
+      const assistantMessageID = SessionMessage.ID.create()
+      yield* bus.publish(SessionEvent.Step.Started, {
+        sessionID: child,
+        assistantMessageID,
+        agent: Agent.ID.make("explore"),
+        model: { id: ID.make("original"), providerID: Provider.ID.make("fake") },
+        started: 0,
+      })
+      yield* bus.publish(SessionEvent.Text.Started, { sessionID: child, assistantMessageID, ordinal: 1 })
+      yield* bus.publish(SessionEvent.Text.Ended, {
+        sessionID: child,
+        assistantMessageID,
+        ordinal: 1,
+        text: "Persisted before shutdown",
+      })
+
+      // The second crash occurs after the previous turn went idle and before another answer.
+      for (const first of [true, false]) {
+        yield* store.claim(child)
+        const resumed = yield* Deferred.make<void>()
+        const context = yield* buildExecution(yield* Scope.fork(yield* Effect.scope), ({ sessionID }) =>
+          sessionID !== child
+            ? Effect.void
+            : Deferred.succeed(resumed, undefined).pipe(
+                Effect.andThen(
+                  Effect.fail(
+                    new AIError({
+                      reason: new TransportError({ message: "Offline", transport: "http", operation: "request" }),
+                    }),
+                  ),
+                ),
+              ),
+        )
+        yield* Context.get(context, SessionRestart.Service).resumeSuspendedSessions
+        yield* Deferred.await(resumed)
+        yield* Context.get(context, SessionExecution.Service).awaitIdle(child)
+        const notices = yield* SessionInbox.list(database.db, parent)
+        expect(notices).toHaveLength(first ? 1 : 2)
+        expect(notices.at(-1)).toMatchObject({
+          payload: {
+            metadata: {
+              state: "error",
+              report: first
+                ? { availability: "partial", messageID: assistantMessageID, route: { model: { id: "original" } } }
+                : { availability: "none" },
+            },
+            text: first
+              ? expect.stringContaining("Persisted before shutdown")
+              : expect.not.stringContaining("Persisted before shutdown"),
+          },
+        })
+      }
     }),
   )
 
@@ -2363,6 +2429,74 @@ describe("SessionRestart background recovery", () => {
         },
       ])
       expect(yield* restarted.pendingBackground).toEqual([])
+    }),
+  )
+
+  it.effect("replays a failed child's partial report once across a repeated outbox delivery", () =>
+    Effect.gen(function* () {
+      const database = yield* Database.Service
+      const jobs = yield* Job.Service
+      const parent = Session.ID.make("ses_partial_replay_parent")
+      const child = Session.ID.make("ses_partial_replay_child")
+      yield* seedSessions(database, [parent])
+      yield* seedSessions(database, [child], { parent_id: parent })
+      const messageID = SessionMessage.ID.create()
+      const route = {
+        agent: Agent.ID.make("build"),
+        model: { providerID: Provider.ID.make("fake"), id: ID.make("actual"), variant: VariantID.make("high") },
+      }
+      const report: Job.SubagentOutboxReport = {
+        notificationID: SessionMessage.ID.create(),
+        status: "error",
+        error: "Provider stopped\n\nPartial output (unverified): file identified",
+        recovery: {
+          kind: "subagent",
+          parentSessionID: parent,
+          childSessionID: child,
+          agent: "explore",
+          description: "Partial inspection",
+          report: { availability: "partial", messageID, route },
+        },
+      }
+      yield* jobs.recordSubagentReport(report)
+      const scope = yield* Scope.make()
+      yield* Effect.addFinalizer(() => Scope.close(scope, Exit.void))
+      const restarted = yield* Job.make.pipe(Effect.provideService(Scope.Scope, scope))
+      const parentWoken = yield* Deferred.make<void>()
+      const drained: Session.ID[] = []
+      const context = yield* buildExecution(
+        scope,
+        ({ sessionID }) =>
+          Effect.sync(() => void drained.push(sessionID)).pipe(
+            Effect.andThen(Deferred.succeed(parentWoken, undefined)),
+          ),
+        undefined,
+        restarted,
+      )
+      const restart = Context.get(context, SessionRestart.Service)
+      yield* restart.resumeSuspendedSessions
+      yield* Deferred.await(parentWoken)
+      expect(drained).toEqual([parent])
+      expect(yield* restarted.pendingBackground).toEqual([])
+      // Simulate a crash after admission but before the outbox acknowledgement.
+      yield* restarted.recordSubagentReport({ ...report, error: "Duplicate payload" })
+      yield* restart.resumeSuspendedSessions
+      expect(yield* restarted.pendingBackground).toEqual([])
+      expect(yield* SessionInbox.list(database.db, parent)).toMatchObject([
+        {
+          id: report.notificationID,
+          type: "synthetic",
+          payload: {
+            text: expect.stringContaining("Provider stopped\n\nPartial output (unverified): file identified"),
+            metadata: {
+              childID: child,
+              state: "error",
+              report: { availability: "partial", messageID, route, validity: "incomplete", verification: "unverified" },
+            },
+          },
+        },
+      ])
+      expect(drained).not.toContain(child)
     }),
   )
 

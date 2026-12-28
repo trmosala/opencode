@@ -1,6 +1,6 @@
 export * as SessionStore from "./store.js"
 
-import { and, asc, desc, eq, gt, isNotNull, isNull, lt, notInArray, or, sql, type SQL } from "drizzle-orm"
+import { and, asc, desc, eq, gt, inArray, isNotNull, isNull, lt, notInArray, or, sql, type SQL } from "drizzle-orm"
 import { Context, Effect, Layer, Option, Schema } from "effect"
 import { Model } from "@opencode/schema/model"
 import { Project } from "@opencode/schema/project"
@@ -63,13 +63,14 @@ export interface Interface {
   /** The model the Session's latest assistant message ran on, read without loading the message. */
   readonly lastModel: (sessionID: Session.ID) => Effect.Effect<Model.Ref | undefined>
   /**
-   * The newest completed, error-free assistant message above the sequence
-   * bound. Reads newest-first in pages so a long run of incomplete steps does
-   * not decode the whole history.
+   * The newest completed, error-free assistant message above the sequence bound.
+   * Recovery selects the newest visible text, including interrupted and failed steps.
+   * For a resumed claim it can also recover text from the same turn before restart.
    */
   readonly lastAssistantAfter: (input: {
     readonly sessionID: Session.ID
     readonly afterSeq?: number
+    readonly mode?: "recovery"
   }) => Effect.Effect<SessionMessage.Assistant | undefined, MessageDecodeError>
   readonly message: (
     messageID: SessionMessage.ID,
@@ -152,6 +153,30 @@ const layer = Layer.effect(
     const messageRow = (messageID: SessionMessage.ID) =>
       db.select().from(SessionMessageTable).where(eq(SessionMessageTable.id, messageID)).get().pipe(Effect.orDie)
 
+    // A restart publishes a new execution start, but shutdown did not close the turn.
+    // Use the last durable prompt or idle before that start only for a resumed claim.
+    // Without a trustworthy boundary, stay within the new execution.
+    const recoveryBoundary = Effect.fnUntraced(function* (sessionID: Session.ID, startedSeq: number) {
+      const boundary = yield* db
+        .select({ seq: SessionMessageTable.seq })
+        .from(SessionMessageTable)
+        .innerJoin(SessionTable, eq(SessionTable.id, SessionMessageTable.session_id))
+        .where(
+          and(
+            eq(SessionMessageTable.session_id, sessionID),
+            isNotNull(SessionTable.time_suspended),
+            gt(SessionTable.resume_attempts, 0),
+            lt(SessionMessageTable.seq, startedSeq),
+            inArray(SessionMessageTable.type, ["idle", "user"]),
+          ),
+        )
+        .orderBy(desc(SessionMessageTable.seq))
+        .limit(1)
+        .get()
+        .pipe(Effect.orDie)
+      return boundary?.seq ?? startedSeq
+    })
+
     return Service.of({
       get: Effect.fnUntraced(function* (sessionID) {
         const row = yield* db.select().from(SessionTable).where(eq(SessionTable.id, sessionID)).get().pipe(Effect.orDie)
@@ -223,6 +248,10 @@ const layer = Layer.effect(
         return row?.model ? Option.getOrUndefined(decodeModelRef(row.model)) : undefined
       }),
       lastAssistantAfter: Effect.fn("SessionStore.lastAssistantAfter")(function* (input) {
+        const after =
+          input.mode === "recovery" && input.afterSeq !== undefined
+            ? yield* recoveryBoundary(input.sessionID, input.afterSeq)
+            : input.afterSeq
         let cursorSeq: number | undefined
         while (true) {
           const rows = yield* db
@@ -231,8 +260,10 @@ const layer = Layer.effect(
             .where(
               and(
                 eq(SessionMessageTable.session_id, input.sessionID),
-                eq(SessionMessageTable.type, "assistant"),
-                input.afterSeq === undefined ? undefined : gt(SessionMessageTable.seq, input.afterSeq),
+                after === undefined
+                  ? eq(SessionMessageTable.type, "assistant")
+                  : inArray(SessionMessageTable.type, ["assistant", "user"]),
+                after === undefined ? undefined : gt(SessionMessageTable.seq, after),
                 cursorSeq === undefined ? undefined : lt(SessionMessageTable.seq, cursorSeq),
               ),
             )
@@ -240,11 +271,24 @@ const layer = Layer.effect(
             .limit(20)
             .all()
             .pipe(Effect.orDie)
-          for (const message of yield* SessionHistory.decodeMessageRows(db, rows)) {
-            if (message.type === "assistant" && message.time.completed !== undefined && message.error === undefined)
-              return message
+          // One execution can deliver multiple assignments. Never hydrate or report across the latest prompt.
+          const boundary = rows.findIndex((row) => row.type === "user")
+          const candidates = boundary === -1 ? rows : rows.slice(0, boundary)
+          // Reports and agent selection only read text and metadata. Decode before touching any tool media.
+          const page = yield* SessionHistory.withParts(db, candidates)
+          for (const row of page) {
+            const decode = SessionHistory.decodeMessageRow(row)
+            const message = yield* input.mode === "recovery"
+              ? decode.pipe(Effect.orElseSucceed(() => undefined))
+              : decode
+            if (message?.type !== "assistant") continue
+            if (input.mode === "recovery") {
+              if (message.content.some((part) => part.type === "text" && part.text.trim().length > 0)) return message
+              continue
+            }
+            if (message.time.completed !== undefined && message.error === undefined) return message
           }
-          if (rows.length < 20) return undefined
+          if (boundary !== -1 || rows.length < 20) return undefined
           cursorSeq = rows[rows.length - 1]!.seq
         }
       }),
