@@ -178,7 +178,9 @@ export const Plugin = {
                 .prompt({
                   sessionID: child.id,
                   ...(input.reportOnly ? { metadata: { subagentReportOnly: true } } : {}),
-                  ...(input.maxToolCalls === undefined ? {} : { metadata: { subagentMaxToolCalls: input.maxToolCalls } }),
+                  ...(input.maxToolCalls === undefined
+                    ? {}
+                    : { metadata: { subagentMaxToolCalls: input.maxToolCalls } }),
                   text:
                     existing === undefined
                       ? ["You are a subagent spawned by another session.", input.prompt].join("\n")
