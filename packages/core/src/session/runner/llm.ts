@@ -345,7 +345,16 @@ const layer = Layer.effect(
             tools: loaded.tools,
             system: transcript.system,
             // An assistant prefill is rejected by models such as Claude Opus 4.6.
-            messages: finalPrompt ? [...transcript.messages, Message.user(finalPrompt)] : transcript.messages,
+            messages: finalPrompt
+              ? [
+                  ...transcript.messages,
+                  Message.make({
+                    role: "user",
+                    content: finalPrompt,
+                    providerMetadata: { opencode: { temporary: true } },
+                  }),
+                ]
+              : transcript.messages,
             // Keep tool definitions on the final Step to preserve the provider's cached prefix.
             toolChoice: finalPrompt || allowance === "report" ? "none" : undefined,
             webSocket: "session",

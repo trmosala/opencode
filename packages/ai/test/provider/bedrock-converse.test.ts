@@ -455,6 +455,45 @@ describe("Bedrock Converse route", () => {
     }),
   )
 
+  it.effect("keeps the compacted report without replaying reasoning bound to a temporary instruction", () =>
+    Effect.gen(function* () {
+      const summary = Message.user("<summary>Forecast checked</summary>")
+      const instruction = Message.make({
+        role: "user",
+        content: "Tool call budget exhausted. Report findings.",
+        providerMetadata: { opencode: { temporary: true } },
+      })
+      const report = yield* generateResponse({
+        ...baseRequest,
+        messages: [summary, instruction],
+        toolChoice: { type: "none" },
+      }).pipe(
+        Effect.provide(
+          fixedBytes(
+            eventStreamBody(
+              ["messageStart", { role: "assistant" }],
+              ["contentBlockDelta", { contentBlockIndex: 0, delta: { reasoningContent: { text: "Checking" } } }],
+              ["contentBlockDelta", { contentBlockIndex: 0, delta: { reasoningContent: { signature: "report_sig" } } }],
+              ["contentBlockStop", { contentBlockIndex: 0 }],
+              ["contentBlockDelta", { contentBlockIndex: 1, delta: { reasoningContent: { redactedContent: "AQ==" } } }],
+              ["contentBlockStop", { contentBlockIndex: 1 }],
+              ["contentBlockDelta", { contentBlockIndex: 2, delta: { text: "Sunny today" } }],
+              ["contentBlockStop", { contentBlockIndex: 2 }],
+              ["messageStop", { stopReason: "end_turn" }],
+            ),
+          ),
+        ),
+      )
+      expect(report.reasoning).toBe("Checking")
+      const resumed = yield* compileRequest({
+        ...baseRequest,
+        messages: [summary, report.message, Message.user("Check tomorrow")],
+        tools: [ToolDefinition.make({ name: "lookup", description: "Lookup data", inputSchema: { type: "object" } })],
+      })
+      expect(resumed.body.messages[1]).toEqual({ role: "assistant", content: [{ text: "Sunny today" }] })
+    }),
+  )
+
   it.effect("lowers assistant tool-call + tool-result message history", () =>
     Effect.gen(function* () {
       const prepared = yield* compileRequest(

@@ -288,7 +288,7 @@ const lowerToolChoice = (toolChoice: NonNullable<LLMRequest["toolChoice"]>) =>
   })
 
 const reasoningMetadata = (state: ParserState, metadata: Record<string, unknown>): ProviderMetadata => ({
-  [state.providerMetadataKey]: state.rewrittenToolHistory ? { ...metadata, rewrittenToolHistory: true } : metadata,
+  [state.providerMetadataKey]: state.temporaryHistory ? { ...metadata, temporaryHistory: true } : metadata,
 })
 
 const reasoningSignature = (part: ReasoningPart, providerMetadataKey: string) => {
@@ -425,7 +425,7 @@ const lowerMessages = Effect.fnUntraced(function* (request: LLMRequest, breakpoi
           continue
         }
         if (part.type === "reasoning") {
-          if (rewriteTools || part.providerMetadata?.[providerMetadataKey]?.rewrittenToolHistory === true) continue
+          if (rewriteTools || part.providerMetadata?.[providerMetadataKey]?.temporaryHistory === true) continue
           const signature = reasoningSignature(part, providerMetadataKey)
           const redactedData = reasoningRedactedData(part, providerMetadataKey)
           if (signature === undefined && redactedData !== undefined) {
@@ -716,7 +716,7 @@ const mapUsage = (usage: BedrockUsageSchema | undefined, providerMetadataKey: st
 
 interface ParserState {
   readonly providerMetadataKey: string
-  readonly rewrittenToolHistory: boolean
+  readonly temporaryHistory: boolean
   readonly tools: ToolStream.State<number>
   // Bedrock splits the finish into `messageStop` (carries `stopReason`) and
   // `metadata` (carries usage). Hold both in state so `onHalt` can emit exactly
@@ -971,7 +971,12 @@ export const protocol = Protocol.make({
     event: BedrockEventStream.Frame.pipe(Schema.decodeTo(BedrockEvent)),
     initial: (request) => ({
       providerMetadataKey: Api.record(request.model.api).metadataKey ?? request.model.provider,
-      rewrittenToolHistory: rewritesToolHistory(request),
+      // Temporary final instructions disappear from the next turn even after compaction removed all tools.
+      temporaryHistory:
+        rewritesToolHistory(request) ||
+        request.messages.some(
+          (message) => message.role === "user" && message.providerMetadata?.opencode?.temporary === true,
+        ),
       tools: ToolStream.empty<number>(),
       finish: undefined,
       usage: undefined,

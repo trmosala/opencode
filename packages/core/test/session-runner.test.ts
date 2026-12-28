@@ -6370,6 +6370,7 @@ describe("SessionRunnerLLM", () => {
     expect(s.requests[4]?.toolChoice).toMatchObject({ type: "none" })
     expect(s.requests[4]?.messages.at(-1)).toMatchObject({
       role: "user",
+      providerMetadata: { opencode: { temporary: true } },
       content: [{ type: "text", text: expect.stringContaining("Tool call budget exhausted") }],
     })
     yield* s.session.prompt({
@@ -6555,6 +6556,7 @@ describe("SessionRunnerLLM", () => {
     expect(s.requests[1]?.tools.map((tool) => tool.name)).toContain("echo")
     expect(s.requests[1]?.messages.at(-1)).toMatchObject({
       role: "user",
+      providerMetadata: { opencode: { temporary: true } },
       content: [{ type: "text", text: expect.stringContaining("MAXIMUM STEPS REACHED") }],
     })
     expect(s.executions).toEqual(["done"])
