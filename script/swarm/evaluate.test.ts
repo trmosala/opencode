@@ -195,6 +195,20 @@ describe("swarm evaluate", () => {
     expect(() => parseInput({ workers: [worker("one", [{ ...calls[1], executed: "true" }])] })).toThrow()
   })
 
+  test("counts malformed calls without treating missing arguments as identical", () => {
+    const calls = [{}, {}, { path: "a" }, { path: "b" }, { path: "a" }].map((input, i) => ({
+      type: "tool",
+      name: "edit",
+      id: `e${i}`,
+      state: { status: "error", input, error: { type: "tool.input-json" } },
+    }))
+    expect(evaluate(parseInput({ workers: [worker("one", calls)] })).errors).toMatchObject({
+      total: 5,
+      deterministic: 5,
+      repeatedDeterministic: 1,
+    })
+  })
+
   test("matches repeated Core permission failures and leaves generic failures unclassified", () => {
     const calls = ["permission.rejected", "permission.rejected", "tool.execution", "tool.execution"].map((type, i) => ({
       type: "tool",

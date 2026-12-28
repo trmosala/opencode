@@ -74,6 +74,8 @@ unparsable `assignment.model`.
   (`permission.rejected`, `tool.input-json`, `provider.unsupported-operation`, `NotFound`, `InvalidInput`,
   `InvalidArgument`, `ValidationError`, `PermissionDenied`) or unclassified (including generic `tool.execution`).
   A repeated deterministic error requires the same tool, input, error type and status.
+  `tool.input-json` failures with an empty input count toward the deterministic total only:
+  Core stores `{}` when it cannot parse the original arguments.
 - `reports`, `contribution` (evidence-labelled workers; assignments with a complete report), `budget` (local calls
   per assignment vs `budget.toolCalls`). Preserve the optional boolean `executed` on tool parts: `true` means
   provider-run, included in totals but excluded from budgets. Workers sharing an assignment share one budget. Conflicting explicit

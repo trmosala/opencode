@@ -75,6 +75,8 @@ export function evaluate(input: Input) {
   const failed = calls.filter((call) => call.part.state.status === "error")
   const signatures = failed
     .filter((call) => errorKind(call.part.state.error) === "deterministic")
+    // Core records {} when parsing fails, even for different original arguments.
+    .filter(({ part }) => part.state.error?.type !== "tool.input-json" || Object.keys(inputOf(part)).length > 0)
     .map(({ part }) =>
       JSON.stringify([part.name, part.state.error?.type, part.state.error?.status, stableJson(inputOf(part))]),
     )
