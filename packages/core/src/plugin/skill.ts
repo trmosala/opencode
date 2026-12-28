@@ -4,7 +4,7 @@ export * as SkillPlugin from "./skill.js"
 
 import { define, type Context } from "@opencode/plugin/effect/plugin"
 import { Document } from "@opencode/schema/config"
-import { Effect } from "effect"
+import { Effect, Stream } from "effect"
 import { AbsolutePath } from "../schema.js"
 import { Skill } from "../skill.js"
 import { Config } from "../config.js"
@@ -36,8 +36,13 @@ export const Plugin = define({
     const environment = yield* Environment.Service
     // The API section and its files describe `opencode://` fetch, which only a local environment has.
     const api = environment.id === Environment.localID && (yield* Flag.enabled("opencode_api"))
-    const swarm = yield* Flag.enabled("swarm")
+    const flags = yield* Flag.Service
     const skills = yield* Skill.Service
+    yield* flags.changes().pipe(
+      Stream.filter((keys) => keys.has("swarm")),
+      Stream.runForEach(() => skills.reload()),
+      Effect.forkScoped({ startImmediately: true }),
+    )
     // Skill.Service rather than ctx.skill, whose editor can't add a skill's files.
     yield* skills.transform((editor) => {
       editor.add(
@@ -62,7 +67,7 @@ export const Plugin = define({
           content: reportContent,
         }),
       )
-      if (!swarm) return
+      if (!flags.current().swarm.enabled) return
       editor.add(
         Skill.Info.make({
           id: Skill.ID.make("swarm"),

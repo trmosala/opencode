@@ -112,6 +112,7 @@ export const make = Effect.gen(function* () {
       started,
     })
     let endsTurn = false
+    let localAttempts = 0
     const toolRuns: Array<{
       readonly call: ToolCall
       readonly fiber: Fiber.Fiber<void, Permission.DeclinedError | QuestionTool.CancelledError>
@@ -162,10 +163,15 @@ export const make = Effect.gen(function* () {
           yield* publisher.publish(event)
           if (firstOutputAt === undefined && publisher.record().outputStarted)
             firstOutputAt = yield* Clock.currentTimeMillis
+          // Malformed local attempts consume a slot but never start a tool fiber.
+          if (event.type === "tool-input-error") {
+            localAttempts++
+            return
+          }
           if (event.type !== "tool-call" || event.providerExecuted) return
           const cancel = makeCancel()
           // Reserve in stream order before forking, independent of which sibling starts or finishes first.
-          const index = toolRuns.length
+          const index = localAttempts++
           toolRuns.push({
             call: event,
             cancel,

@@ -424,7 +424,12 @@ const lowerMessages = Effect.fnUntraced(function* (request: LLMRequest, breakpoi
           continue
         }
         if (part.type === "tool-call") {
-          content.push(lowerToolCall(part, normalizeID))
+          // Converse requires toolConfig for native tool history. Keep the evidence on text-only steps.
+          content.push(
+            request.toolChoice?.type === "none"
+              ? { text: `Previous call ${part.name} (${part.id}): ${ProviderShared.encodeJson(part.input)}` }
+              : lowerToolCall(part, normalizeID),
+          )
           continue
         }
       }
@@ -434,6 +439,15 @@ const lowerMessages = Effect.fnUntraced(function* (request: LLMRequest, breakpoi
 
     const content: BedrockUserBlock[] = []
     for (const part of message.content) {
+      if (request.toolChoice?.type === "none") {
+        content.push({ text: `Previous ${part.result.type === "error" ? "error" : "result"} (${part.id}):` })
+        for (const item of yield* lowerToolResultContent(part, documentNames)) {
+          content.push("json" in item ? { text: ProviderShared.encodeJson(item.json) } : item)
+        }
+        const cachePoint = BedrockCache.block(breakpoints, part.cache)
+        if (cachePoint) content.push(cachePoint)
+        continue
+      }
       const result = yield* lowerToolResult(part, documentNames, normalizeID)
       const images: BedrockMedia.ImageBlock[] = hoistImages
         ? result.toolResult.content.filter((item) => "image" in item)
@@ -592,11 +606,10 @@ const fromRequest = Effect.fn("BedrockConverse.fromRequest")(function* (request:
   // tools → system → messages order to favour the highest-impact prefixes.
   const breakpoints = BedrockCache.breakpoints(request.model)
   const toolConfig = (() => {
-    if (definitions.length === 0) return undefined
+    // Converse has no native "none": sending definitions would still allow calls.
+    if (definitions.length === 0 || request.toolChoice?.type === "none") return undefined
     return {
       tools: lowerTools(breakpoints, definitions),
-      // Converse has no native "none". Keep definitions stable for prompt
-      // caching and omit only the unsupported choice.
       toolChoice,
     }
   })()

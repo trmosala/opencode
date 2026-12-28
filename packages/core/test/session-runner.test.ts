@@ -6368,7 +6368,10 @@ describe("SessionRunnerLLM", () => {
     expect(userTexts(s.requests[3])[0]).toContain("<summary>")
     expect(s.executions).toEqual(["first", "second"])
     expect(s.requests[4]?.toolChoice).toMatchObject({ type: "none" })
-    expect(JSON.stringify(s.requests[4]?.messages)).toContain("Tool call budget exhausted")
+    expect(s.requests[4]?.messages.at(-1)).toMatchObject({
+      role: "user",
+      content: [{ type: "text", text: expect.stringContaining("Tool call budget exhausted") }],
+    })
     yield* s.session.prompt({
       sessionID,
       text: "Check the conclusion",
@@ -6380,6 +6383,37 @@ describe("SessionRunnerLLM", () => {
     expect(s.executions).toEqual(["first", "second", "new"])
     expect(s.requests[6]?.toolChoice).toMatchObject({ type: "none" })
   })
+
+  for (const sibling of [false, true]) {
+    scenario(
+      `charges malformed child input ${sibling ? "before a parallel sibling" : "on the next step"}`,
+      function* (s) {
+        yield* s.db
+          .update(SessionTable)
+          .set({ parent_id: otherSessionID })
+          .where(eq(SessionTable.id, sessionID))
+          .run()
+          .pipe(Effect.orDie)
+        yield* s.session.prompt({
+          sessionID,
+          text: "Check one source",
+          metadata: { subagentMaxToolCalls: 1 },
+          resume: false,
+        })
+        const invalid = StreamEvent.toolInputError({ id: "invalid", name: "echo", raw: "{" })
+        yield* s.llm.push(
+          sibling
+            ? TestLLM.toolCalls(invalid, StreamEvent.toolCall({ id: "extra", name: "echo", input: { text: "extra" } }))
+            : TestLLM.toolCalls(invalid),
+          TestLLM.text("No usable result", "report"),
+        )
+        yield* s.resume
+        expect(s.executions).toEqual([])
+        expect(s.requests).toHaveLength(2)
+        expect(s.requests[1]?.toolChoice).toMatchObject({ type: "none" })
+      },
+    )
+  }
 
   scenario("charges inline child calls after replay and resets only when queued work is delivered", function* (s) {
     yield* s.db
@@ -6406,7 +6440,9 @@ describe("SessionRunnerLLM", () => {
         ]),
       ),
     )
-    expect(yield* s.db.select().from(SessionPartTable).where(eq(SessionPartTable.session_id, sessionID)).all()).toEqual([])
+    expect(yield* s.db.select().from(SessionPartTable).where(eq(SessionPartTable.session_id, sessionID)).all()).toEqual(
+      [],
+    )
     yield* s.session.prompt({ sessionID, text: "Next assignment", delivery: "queue", resume: false })
     yield* s.session.synthetic({ sessionID, text: "Background update", resume: false })
     yield* s.llm.push(
@@ -6518,7 +6554,7 @@ describe("SessionRunnerLLM", () => {
     // Protocols with native "none" keep these definitions for prompt caching.
     expect(s.requests[1]?.tools.map((tool) => tool.name)).toContain("echo")
     expect(s.requests[1]?.messages.at(-1)).toMatchObject({
-      role: "assistant",
+      role: "user",
       content: [{ type: "text", text: expect.stringContaining("MAXIMUM STEPS REACHED") }],
     })
     expect(s.executions).toEqual(["done"])
@@ -7668,14 +7704,14 @@ describe("SessionRunnerLLM", () => {
     expect(s.requests[1]?.toolChoice).toBeUndefined()
     expect(s.requests[1]?.tools.map((tool) => tool.name)).toContain("echo")
     expect(s.requests[1]?.messages.at(-1)).not.toMatchObject({
-      role: "assistant",
+      role: "user",
       content: [{ type: "text", text: expect.stringContaining("MAXIMUM STEPS REACHED") }],
     })
     expect(s.requests[2]?.toolChoice).toMatchObject({ type: "none" })
     // The final step keeps tool definitions to preserve provider prompt caching.
     expect(s.requests[2]?.tools.map((tool) => tool.name)).toContain("echo")
     expect(s.requests[2]?.messages.at(-1)).toMatchObject({
-      role: "assistant",
+      role: "user",
       content: [{ type: "text", text: expect.stringContaining("MAXIMUM STEPS REACHED") }],
     })
     expect(s.executions).toEqual(["recovered"])

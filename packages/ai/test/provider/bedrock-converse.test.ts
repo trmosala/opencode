@@ -367,7 +367,7 @@ describe("Bedrock Converse route", () => {
     }),
   )
 
-  it.effect("keeps tools and omits the unsupported choice when tool choice is none", () =>
+  it.effect("omits tool configuration for text-only requests", () =>
     Effect.gen(function* () {
       const prepared = yield* compileRequest({
         ...baseRequest,
@@ -381,18 +381,35 @@ describe("Bedrock Converse route", () => {
         toolChoice: { type: "none" },
       })
 
-      expect(prepared.body.toolConfig).toMatchObject({
-        tools: [
-          {
-            toolSpec: {
-              name: "lookup",
-              description: "Lookup data",
-              inputSchema: { json: { type: "object", properties: { query: { type: "string" } } } },
-            },
-          },
+      expect(prepared.body.toolConfig).toBeUndefined()
+    }),
+  )
+
+  it.effect("preserves previous findings without native tool blocks on a text-only follow-up", () =>
+    Effect.gen(function* () {
+      const prepared = yield* compileRequest({
+        ...baseRequest,
+        messages: [
+          Message.user("Check the weather"),
+          Message.assistant([ToolCallPart.make({ id: "tool_1", name: "lookup", input: { query: "weather" } })]),
+          Message.tool({ id: "tool_1", name: "lookup", result: { forecast: "sunny" } }),
+          Message.user("Report findings"),
         ],
+        toolChoice: { type: "none" },
       })
-      expect(prepared.body.toolConfig?.toolChoice).toBeUndefined()
+      expect(prepared.body.toolConfig).toBeUndefined()
+      expect(prepared.body.messages).toEqual([
+        { role: "user", content: [{ text: "Check the weather" }] },
+        { role: "assistant", content: [{ text: expect.stringContaining("lookup (tool_1)") }] },
+        {
+          role: "user",
+          content: [
+            { text: expect.stringContaining("tool_1") },
+            { text: expect.stringContaining("sunny") },
+            { text: "Report findings" },
+          ],
+        },
+      ])
     }),
   )
 

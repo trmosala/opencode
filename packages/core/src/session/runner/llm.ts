@@ -258,7 +258,9 @@ const layer = Layer.effect(
         .select({
           seq: SessionMessageTable.seq,
           report: sql<string | null>`json_type(${SessionMessageTable.data}, '$.metadata.subagentReportOnly')`,
-          budget: sql<number | null>`case when json_type(${SessionMessageTable.data}, '$.metadata.subagentMaxToolCalls') = 'integer' then json_extract(${SessionMessageTable.data}, '$.metadata.subagentMaxToolCalls') end`,
+          budget: sql<
+            number | null
+          >`case when json_type(${SessionMessageTable.data}, '$.metadata.subagentMaxToolCalls') = 'integer' then json_extract(${SessionMessageTable.data}, '$.metadata.subagentMaxToolCalls') end`,
         })
         .from(SessionMessageTable)
         .where(and(eq(SessionMessageTable.session_id, loaded.session.id), eq(SessionMessageTable.type, "user")))
@@ -285,7 +287,9 @@ const layer = Layer.effect(
               FROM ${SessionMessageTable} AS message, json_each(message.data, '$.content') AS content
               WHERE ${scope} AND content.type = 'object' AND json_extract(content.value, '$.type') = 'tool'
             )
-            WHERE json_extract(data, '$.time.ran') IS NOT NULL AND json_extract(data, '$.executed') IS NOT 1
+            WHERE json_extract(data, '$.executed') IS NOT 1
+              AND (json_extract(data, '$.time.ran') IS NOT NULL
+                OR json_extract(data, '$.state.error.type') IN ('tool.input-json', 'tool.input-incomplete'))
           `,
         )
         .pipe(Effect.orDie)
@@ -340,7 +344,8 @@ const layer = Layer.effect(
             model: loaded.model,
             tools: loaded.tools,
             system: transcript.system,
-            messages: finalPrompt ? [...transcript.messages, Message.assistant(finalPrompt)] : transcript.messages,
+            // An assistant prefill is rejected by models such as Claude Opus 4.6.
+            messages: finalPrompt ? [...transcript.messages, Message.user(finalPrompt)] : transcript.messages,
             // Keep tool definitions on the final Step to preserve the provider's cached prefix.
             toolChoice: finalPrompt || allowance === "report" ? "none" : undefined,
             webSocket: "session",
