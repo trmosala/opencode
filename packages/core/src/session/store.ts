@@ -172,8 +172,21 @@ const layer = Layer.effect(
         .limit(1)
         .get()
         .pipe(Effect.orDie)
-      if (boundary?.start == null) return boundary?.seq ?? startedSeq
-      return Math.max(boundary.start, boundary.seq ?? boundary.start)
+      if (!boundary) return startedSeq
+      if (boundary.start != null) return Math.max(boundary.start, boundary.seq ?? boundary.start)
+      if (boundary.seq != null) return boundary.seq
+
+      // A pre-upgrade claim can lack both markers on its first synthetic turn.
+      // Only widen recovery if that input preceded any assistant output.
+      const first = yield* db
+        .select({ type: SessionMessageTable.type, seq: SessionMessageTable.seq })
+        .from(SessionMessageTable)
+        .where(and(eq(SessionMessageTable.session_id, sessionID), lt(SessionMessageTable.seq, startedSeq)))
+        .orderBy(asc(SessionMessageTable.seq))
+        .limit(1)
+        .get()
+        .pipe(Effect.orDie)
+      return first?.type === "synthetic" ? first.seq : startedSeq
     })
 
     return Service.of({

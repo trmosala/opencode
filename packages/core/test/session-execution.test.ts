@@ -190,9 +190,10 @@ describe("SessionExecution lifecycle", () => {
     }),
   )
 
-  for (const scenario of ["direct", "background", "cancelled", "resumed"] as const) {
+  for (const scenario of ["direct", "background", "cancelled", "resumed", "upgraded"] as const) {
     it.effect(`recovers persisted findings after restart: ${scenario}`, () =>
       Effect.gen(function* () {
+        const resumes = scenario === "resumed" || scenario === "upgraded"
         const database = yield* Database.Service
         const bus = yield* Bus.Service
         const parent = Session.ID.make("ses_report_parent")
@@ -203,9 +204,9 @@ describe("SessionExecution lifecycle", () => {
         yield* bus.publish(
           SessionEvent.Execution.Started,
           { sessionID: child },
-          { commit: (seq) => store.claim(child, seq) },
+          { commit: (seq) => store.claim(child, scenario === "upgraded" ? undefined : seq) },
         )
-        if (scenario === "resumed") {
+        if (resumes) {
           yield* bus.publish(SessionEvent.Synthetic, { sessionID: child, text: "Inspect startup" })
         } else {
           yield* seedInbox(database, child, ["steer"])
@@ -267,12 +268,12 @@ describe("SessionExecution lifecycle", () => {
               ),
             )
           },
-          { maxAttempts: scenario === "resumed" ? 2 : 1 },
+          { maxAttempts: resumes ? 2 : 1 },
         )
         const restart = Context.get(context, SessionRestart.Service)
         const execution = Context.get(context, SessionExecution.Service)
         yield* restart.resumeSuspendedSessions
-        if (scenario === "resumed") yield* Deferred.await(resumed)
+        if (resumes) yield* Deferred.await(resumed)
         yield* execution.awaitIdle(child)
         yield* execution.awaitIdle(parent)
         yield* restart.resumeSuspendedSessions
@@ -292,7 +293,7 @@ describe("SessionExecution lifecycle", () => {
             },
           },
         })
-        expect(drained.filter((id) => id === child)).toHaveLength(scenario === "resumed" ? 1 : 0)
+        expect(drained.filter((id) => id === child)).toHaveLength(resumes ? 1 : 0)
         expect((yield* claims(database))[child]).toBeFalse()
       }),
     )
