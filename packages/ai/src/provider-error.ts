@@ -96,6 +96,7 @@ const AUTH_CODES = new Set([
   "permission_denied",
   "api_key_invalid",
   "wpp_auth_required",
+  "wpp_project_access_denied",
 ])
 const SERVER_CODES = new Set([
   "api_error",

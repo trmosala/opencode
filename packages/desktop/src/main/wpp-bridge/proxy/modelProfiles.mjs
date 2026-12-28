@@ -297,8 +297,12 @@ const HIDDEN_ROUTE_FAMILIES = [
 ]
 const RESERVED_MODEL_PREFIXES = ["CM_GPT6.3", "CM_GPT6.2", "CM_GPT6.1", "CM_Gemini4_Neon"]
 
+export function canonicalModelId(modelId) {
+  return RENAMED_MODEL_IDS.get(modelId) ?? modelId
+}
+
 export function resolveModelProfile(modelId) {
-  const id = RENAMED_MODEL_IDS.get(modelId) ?? modelId
+  const id = canonicalModelId(modelId)
   const profile = Object.hasOwn(MODEL_PROFILES, id) ? MODEL_PROFILES[id] : undefined
   if (profile) {
     if (!Object.hasOwn(profile, "reasoningEfforts")) return profile

@@ -90,7 +90,9 @@ for (const code of [
   "o1_code_tool_choice_violation",
   "o1_code_task_incomplete",
   "o1_code_submission_unverified",
+  "wpp_project_access_denied",
 ]) {
+  const denied = code === "wpp_project_access_denied"
   const requests: Array<string> = []
   const it = testEffect(layers(code, requests))
 
@@ -171,7 +173,7 @@ for (const code of [
       const failure = Exit.isFailure(result) ? Cause.squash(result.cause) : undefined
       expect(failure).toBeInstanceOf(AIError)
       expect(failure instanceof AIError ? [failure.reason._tag, failure.code, failure.isRetryable] : []).toEqual([
-        "InvalidProviderOutput",
+        denied ? "Authentication" : "InvalidProviderOutput",
         code,
         false,
       ])
@@ -181,7 +183,7 @@ for (const code of [
       // Visible prose survives on the failed assistant message.
       expect(data?.content?.filter((part) => part.type === "text").map((part) => part.text)).toEqual([VISIBLE])
       expect(data?.finish).toBe("error")
-      expect(data?.error?.type).toBe("provider.invalid-output")
+      expect(data?.error?.type).toBe(denied ? "provider.auth" : "provider.invalid-output")
       // No side effects: no tool ran, no tool part, no retry scheduled.
       expect(executions).toBe(0)
       expect(data?.content?.some((part) => part.type === "tool")).toBe(false)

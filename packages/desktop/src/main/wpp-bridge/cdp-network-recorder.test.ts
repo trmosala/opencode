@@ -2,6 +2,11 @@ import { describe, expect, test } from "bun:test"
 import { createCdpNetworkReducer, reduceCdpNetworkEvent, summarizeCdpWindow } from "./cdp-network-recorder"
 
 describe("cdp network reducer", () => {
+  test("distinguishes a missing submission boundary from an observed empty window", () => {
+    expect(summarizeCdpWindow([], Infinity).requestCount).toBeUndefined()
+    expect(summarizeCdpWindow([], 100).requestCount).toBe(0)
+  })
+
   test("summarizes a completed model request", () => {
     const records = []
 

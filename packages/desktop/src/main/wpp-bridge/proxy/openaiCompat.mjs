@@ -36,7 +36,7 @@ import { collectImageInputs } from "./imageInputs.mjs"
 import { buildContextMetrics, buildResponseMetrics } from "./contextMetrics.mjs"
 import { estimateTokens } from "./tokenEstimate.mjs"
 import { resolveUsage } from "./usage.mjs"
-import { DEFAULT_MODEL_ID, MODEL_IDS, resolveRequestModelProfile } from "./modelProfiles.mjs"
+import { canonicalModelId, DEFAULT_MODEL_ID, MODEL_IDS, resolveRequestModelProfile } from "./modelProfiles.mjs"
 // Must stay above O1_CODE_CONTEXT_LIMIT's usable window in chars plus serialization overhead (providerConfig.mjs).
 const DEFAULT_MAX_PROMPT_CHARS = 850000
 const STREAM_KEEP_ALIVE_MS = 10000
@@ -144,16 +144,18 @@ export async function handleChatCompletions(request, response, input, { bridge =
   const model = input.model || DEFAULT_MODEL_ID
   // A recorded session selection must match its runtime route. Only standalone diagnostic
   // requests may override the route or rely on the legacy unknown-model fallback.
-  if (
-    (hasParentSession(request.headers) || request.headers?.["x-opencode-session-id"]) &&
-    (!MODEL_IDS.includes(input.model) || (input.o1_code_model && input.o1_code_model !== input.model))
-  ) {
+  const session = hasParentSession(request.headers) || request.headers?.["x-opencode-session-id"]
+  const selected = canonicalModelId(input.model)
+  const override = canonicalModelId(input.o1_code_model)
+
+  if (session && (!MODEL_IDS.includes(selected) || (override && override !== selected))) {
     const error = new Error(`Unknown or conflicting session model: ${input.model}`)
     error.statusCode = 400
     error.type = "invalid_model"
     throw error
   }
-  const profile = resolveRequestModelProfile(input)
+
+  const profile = resolveRequestModelProfile(session ? { ...input, o1_code_model: undefined } : input)
   const startedAt = new Date().toISOString()
   const target = input.o1_code_target || "coding-agent"
 
@@ -748,7 +750,7 @@ export function shouldRetryFreshReplay(error, { streamSession, isCompaction }) {
 const TOOL_DIRECTIVE =
   /(?:^\s*[-*+]?|:|\b(?:and|please|must|should|always|first|now|also)|\b(?:can|could|would|will)\s+you|\b(?:you\s+need|(?:want|need|ask)\s+you)\s+to)\s*(?:use|call|invoke|run)\s+|\b(?:with|via|using)\s+/gi
 const TOOL_OBJECT =
-  /^(?:(?:the|a|an|your|any|our|all|available|provided|local|repository|workspace|built-in|appropriate|relevant|necessary|requisite|external|code|search|read|grep|glob|edit|write|shell|web|file|browser|bash|`[\w.-]+`|and)\s+){0,6}tools?\b(?!\s+(?:results?|outputs?|history|logs?|transcripts?|responses?|evidence|calls?\s+(?:already|made|from|above|so far))\b)/i
+  /^(?:(?:the|a|an|your|any|our|all|only|available|provided|local|repository|workspace|built-in|appropriate|relevant|necessary|requisite|external|code|search|read|grep|glob|edit|write|shell|web|file|browser|bash|`[\w.-]+`|and)\s+){0,6}tools?\b(?!\s+(?:results?|outputs?|history|logs?|transcripts?|responses?|evidence|calls?\s+(?:already|made|from|above|so far))\b)/i
 // "What you found with tools" and "evidence collected using tools" refer to earlier work.
 const PRIOR_TOOL_WORK = /\b(?:found|gathered|collected|obtained|discovered|verified|observed|done|results? of)\s*$/i
 const MULTI_TOOL_DIRECTIVE =

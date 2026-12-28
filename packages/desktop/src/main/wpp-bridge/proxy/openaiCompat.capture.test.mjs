@@ -82,7 +82,7 @@ describe("WPP conversation ownership", () => {
   test.each([
     [{ "x-parent-session-id": "parent" }, { model: "CM_Unlisted" }],
     [{ "x-opencode-parent-session-id": "parent" }, { model: "CM_Unlisted" }],
-    [{ "x-opencode-parent-session-id": "parent" }, { model: "CM_Opus 5 - High" }],
+    [{ "x-opencode-parent-session-id": "parent" }, { model: "CM_Opus 5 - High", o1_code_model: "CM_Opus5.5-Auto" }],
     [{ "x-parent-session-id": "parent" }, { model: "CM_Opus5.5-XHigh", o1_code_model: "CM_Unlisted" }],
     [{ "x-parent-session-id": "parent" }, { model: "CM_Opus5.5-XHigh", o1_code_model: "CM_Opus5.5-Medium" }],
     [{ "x-opencode-session-id": "primary" }, { model: "CM_Unlisted" }],
@@ -161,8 +161,13 @@ describe("WPP conversation ownership", () => {
 })
 
 describe("Opus High routing compatibility", () => {
-  for (const model of ["CM_Opus 5 - High", "CM_Opus5.5-High"]) {
-    test(`routes ${model} to the renamed WPP agent`, async () => {
+  for (const [model, o1_code_model] of [
+    ["CM_Opus 5 - High"],
+    ["CM_Opus5.5-High"],
+    ["CM_Opus 5 - High", "CM_Opus5.5-High"],
+    ["CM_Opus5.5-High", "CM_Opus 5 - High"],
+  ]) {
+    test(`routes ${model} with override ${o1_code_model} to the renamed WPP agent`, async () => {
       const calls = []
       const response = fakeResponse()
       const bridge = {
@@ -175,9 +180,15 @@ describe("Opus High routing compatibility", () => {
       try {
         await withNoRunLogs(() =>
           handleChatCompletions(
-            { headers: { ...IDENTITY, "x-session-affinity": "sess-opus-high" } },
+            {
+              headers: {
+                ...IDENTITY,
+                "x-session-affinity": "sess-opus-high",
+                "x-opencode-session-id": "sess-opus-high",
+              },
+            },
             response,
-            { ...body(user("hello")), model },
+            { ...body(user("hello")), model, o1_code_model },
             { bridge },
           ),
         )
@@ -712,6 +723,8 @@ describe("required tool-call recovery", () => {
     ["Do not search and use tools again.", false],
     ["Return findings using the tool results above.", false],
     ["Use the tools available to you.", true],
+    ["Use only the local tools to inspect the project.", true],
+    ["Use only the tool results above.", false],
     ["Please use the code search tool.", true],
     ["Use `read` and `grep` tools to check the files.", true],
     ["Use the existing findings, then call a local tool to verify the result.", true],
