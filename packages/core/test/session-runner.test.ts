@@ -64,6 +64,7 @@ import { Agent } from "@opencode/core/agent"
 import { Config } from "@opencode/core/config"
 import { Document, Info } from "@opencode/schema/config"
 import { ConfigCompaction } from "@opencode/schema/config/compaction"
+import { ConfigExperimental } from "@opencode/schema/config/experimental"
 import { Tool } from "@opencode/core/tool"
 import type { Info as ToolInfo } from "@opencode/schema/tool"
 import {
@@ -5301,7 +5302,18 @@ describe("SessionRunnerLLM", () => {
   })
 
   scenario("durably fails local tools left running by a prior process before continuing", function* (s) {
-    yield* s.admit("Recover interrupted tool")
+    yield* s.db
+      .update(SessionTable)
+      .set({ parent_id: otherSessionID })
+      .where(eq(SessionTable.id, sessionID))
+      .run()
+      .pipe(Effect.orDie)
+    yield* s.session.prompt({
+      sessionID,
+      text: "Recover interrupted tool",
+      metadata: { subagentMaxToolCalls: 1 },
+      resume: false,
+    })
     yield* SessionInbox.promote(s.db, s.bus, sessionID, "steer")
     const assistantMessageID = SessionMessage.ID.create()
     yield* s.bus.publish(SessionEvent.Step.Started, {
@@ -5335,7 +5347,8 @@ describe("SessionRunnerLLM", () => {
     yield* s.resume
 
     expect(s.requests).toHaveLength(1)
-    expect(messageRoles(s.requests[0])).toEqual(["user", "assistant", "tool"])
+    expect(s.requests[0]?.toolChoice).toMatchObject({ type: "none" })
+    expect(JSON.stringify(s.requests[0]?.messages)).toContain("Tool call budget exhausted")
     expect(yield* s.context).toMatchObject([
       Expected.user("Recover interrupted tool"),
       Expected.assistant({}, [
@@ -6325,6 +6338,162 @@ describe("SessionRunnerLLM", () => {
       { role: "tool", content: [{ type: "tool-result", id: "call-first" }] },
       { role: "user", content: [{ type: "text", text: "Proceed without second tool" }] },
     ])
+  })
+
+  scenario("caps parallel child calls across compaction and gives the next assignment a fresh budget", function* (s) {
+    yield* setupOverflowRecovery(s)
+    yield* s.db
+      .update(SessionTable)
+      .set({ parent_id: otherSessionID })
+      .where(eq(SessionTable.id, sessionID))
+      .run()
+      .pipe(Effect.orDie)
+    yield* s.session.prompt({
+      sessionID,
+      text: "Investigate with two calls",
+      metadata: { subagentMaxToolCalls: 2 },
+      resume: false,
+    })
+    yield* s.llm.push(
+      TestLLM.toolCall("call-first", "echo", { text: "first" }),
+      TestLLM.failAfter(providerRejected({ message: "prompt too long", classification: "context-overflow" })),
+      TestLLM.text("## Objective\n- Finish investigating", "text-summary"),
+      TestLLM.toolCalls(
+        StreamEvent.toolCall({ id: "call-second", name: "echo", input: { text: "second" } }),
+        StreamEvent.toolCall({ id: "call-over", name: "echo", input: { text: "over" } }),
+      ),
+      TestLLM.text("Findings", "text-findings"),
+    )
+    yield* s.resume
+    expect(userTexts(s.requests[3])[0]).toContain("<summary>")
+    expect(s.executions).toEqual(["first", "second"])
+    expect(s.requests[4]?.toolChoice).toMatchObject({ type: "none" })
+    expect(JSON.stringify(s.requests[4]?.messages)).toContain("Tool call budget exhausted")
+    yield* s.session.prompt({
+      sessionID,
+      text: "Check the conclusion",
+      metadata: { subagentMaxToolCalls: 1 },
+      resume: false,
+    })
+    yield* s.llm.push(TestLLM.toolCall("call-new", "echo", { text: "new" }), TestLLM.text("Checked", "text-done"))
+    yield* s.resume
+    expect(s.executions).toEqual(["first", "second", "new"])
+    expect(s.requests[6]?.toolChoice).toMatchObject({ type: "none" })
+  })
+
+  scenario("charges inline child calls after replay and resets only when queued work is delivered", function* (s) {
+    yield* s.db
+      .update(SessionTable)
+      .set({ parent_id: otherSessionID })
+      .where(eq(SessionTable.id, sessionID))
+      .run()
+      .pipe(Effect.orDie)
+    yield* s.session.prompt({
+      sessionID,
+      text: "Check one source",
+      metadata: { subagentMaxToolCalls: 1 },
+      resume: false,
+    })
+    yield* s.llm.push(TestLLM.toolCall("initial", "echo", { text: "initial" }), TestLLM.text("Done", "first-report"))
+    yield* s.resume
+    yield* replaySessionProjection(sessionID).pipe(
+      Effect.provide(
+        Config.testLayer([
+          new Document({
+            type: "document",
+            info: new Info({ experimental: new ConfigExperimental.Info({ part_rows: false }) }),
+          }),
+        ]),
+      ),
+    )
+    expect(yield* s.db.select().from(SessionPartTable).where(eq(SessionPartTable.session_id, sessionID)).all()).toEqual([])
+    yield* s.session.prompt({ sessionID, text: "Next assignment", delivery: "queue", resume: false })
+    yield* s.session.synthetic({ sessionID, text: "Background update", resume: false })
+    yield* s.llm.push(
+      TestLLM.toolCall("over", "echo", { text: "over" }),
+      TestLLM.toolCall("next", "echo", { text: "next" }),
+      TestLLM.text("Finished", "second-report"),
+    )
+    yield* s.resume
+    expect(s.executions).toEqual(["initial", "next"])
+    expect(s.requests[2]?.toolChoice).toMatchObject({ type: "none" })
+    expect(userTexts(s.requests[2])).not.toContain("Next assignment")
+    expect(userTexts(s.requests[3])).toContain("Next assignment")
+    expect(s.requests[4]?.toolChoice).toBeUndefined()
+  })
+
+  scenario("charges a failed child call across a stream retry and excludes hosted work", function* (s) {
+    yield* s.db
+      .update(SessionTable)
+      .set({ parent_id: otherSessionID })
+      .where(eq(SessionTable.id, sessionID))
+      .run()
+      .pipe(Effect.orDie)
+    yield* s.session.prompt({
+      sessionID,
+      text: "Investigate with two local calls",
+      metadata: { subagentMaxToolCalls: 2 },
+      resume: false,
+    })
+    yield* s.llm.push(
+      TestLLM.failAfter(
+        incompleteStream(),
+        hostedCall("hosted", "reference"),
+        StreamEvent.toolResult({
+          id: "hosted",
+          name: "web_search",
+          result: { type: "text", value: "reference" },
+          providerExecuted: true,
+        }),
+        StreamEvent.toolCall({ id: "failed", name: "defect", input: {} }),
+      ),
+      TestLLM.toolCalls(
+        StreamEvent.toolCall({ id: "last", name: "echo", input: { text: "allowed" } }),
+        StreamEvent.toolCall({ id: "extra", name: "echo", input: { text: "extra" } }),
+      ),
+      TestLLM.toolCall("ignored", "echo", { text: "ignored" }),
+    )
+    const scheduled = yield* subscribeRetries(s)
+    const run = yield* s.resume.pipe(Effect.forkChild)
+    yield* Queue.take(scheduled)
+    yield* TestClock.adjust("2400 millis")
+    yield* Fiber.join(run)
+
+    expect(s.requests).toHaveLength(3)
+    expect(s.requests[1]?.toolChoice).toBeUndefined()
+    expect(s.requests[2]?.toolChoice).toMatchObject({ type: "none" })
+    expect(s.executions).toEqual(["allowed"])
+  })
+
+  scenario("restricts a reporting follow-up to text and restores tools for the next child assignment", function* (s) {
+    yield* setupOverflowRecovery(s)
+    yield* s.db
+      .update(SessionTable)
+      .set({ parent_id: otherSessionID })
+      .where(eq(SessionTable.id, sessionID))
+      .run()
+      .pipe(Effect.orDie)
+    yield* s.session.prompt({
+      sessionID,
+      text: "Send findings",
+      metadata: { subagentReportOnly: true },
+      resume: false,
+    })
+    yield* s.llm.push(
+      TestLLM.failAfter(providerRejected({ message: "prompt too long", classification: "context-overflow" })),
+      TestLLM.text("## Objective\n- Send findings", "text-summary"),
+      TestLLM.toolCall("call-report", "echo", { text: "prohibited" }),
+    )
+    yield* s.resume
+    expect(s.requests[0]?.toolChoice).toMatchObject({ type: "none" })
+    expect(userTexts(s.requests[2])[0]).toContain("<summary>")
+    expect(s.requests[2]?.toolChoice).toMatchObject({ type: "none" })
+    expect(s.requests).toHaveLength(3)
+    expect(s.executions).toEqual([])
+    yield* s.llm.push(TestLLM.toolCall("call-followup", "echo", { text: "allowed" }), TestLLM.text("Done", "text-end"))
+    yield* s.runPrompt("Continue investigating")
+    expect(s.requests[3]?.toolChoice).toBeUndefined()
+    expect(s.executions).toEqual(["allowed"])
   })
 
   scenario("forces a text response on an agent's configured final step", function* (s) {

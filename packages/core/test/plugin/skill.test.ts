@@ -125,4 +125,62 @@ describe("SkillPlugin.Plugin", () => {
       expect(opencode?.content).toContain("opencode://")
     }),
   )
+
+  it.effect("registers the swarm skill when the swarm flag is enabled", () =>
+    Effect.gen(function* () {
+      const skill = yield* Skill.Service
+      yield* SkillPlugin.Plugin.effect(
+        host({
+          skill: { list: () => Effect.die("unused skill.list"), transform: skill.transform, reload: skill.reload },
+        }),
+      ).pipe(
+        Effect.provide(config()),
+        Effect.provide(Flag.testLayer([], { app: { channel: "latest" }, overrides: "swarm" })),
+        Effect.provide(localEnvironment),
+      )
+      const swarm = (yield* skill.list()).find((item) => item.id === "swarm")
+      expect(swarm).toEqual(
+        expect.objectContaining({
+          name: "Swarm",
+          path: "skill://swarm/SKILL.md",
+          description: expect.stringContaining("explicitly asks to delegate"),
+          content: SkillPlugin.SwarmContent,
+        }),
+      )
+    }),
+  )
+
+  it.effect("leaves the swarm skill out when the swarm flag is turned off", () =>
+    Effect.gen(function* () {
+      const skill = yield* Skill.Service
+      yield* SkillPlugin.Plugin.effect(
+        host({
+          skill: { list: () => Effect.die("unused skill.list"), transform: skill.transform, reload: skill.reload },
+        }),
+      ).pipe(
+        Effect.provide(config()),
+        Effect.provide(Flag.testLayer([], { app: { channel: "dev" }, overrides: "-swarm" })),
+        Effect.provide(localEnvironment),
+      )
+      const skills = yield* skill.list()
+      expect(skills.find((item) => item.id === "report")).toBeDefined()
+      expect(skills.find((item) => item.id === "swarm")).toBeUndefined()
+    }),
+  )
+
+  it.effect("leaves the swarm skill out of releases by default", () =>
+    Effect.gen(function* () {
+      const skill = yield* Skill.Service
+      yield* SkillPlugin.Plugin.effect(
+        host({
+          skill: { list: () => Effect.die("unused skill.list"), transform: skill.transform, reload: skill.reload },
+        }),
+      ).pipe(
+        Effect.provide(config()),
+        Effect.provide(Flag.testLayer([], { app: { channel: "latest" } })),
+        Effect.provide(localEnvironment),
+      )
+      expect((yield* skill.list()).find((item) => item.id === "swarm")).toBeUndefined()
+    }),
+  )
 })

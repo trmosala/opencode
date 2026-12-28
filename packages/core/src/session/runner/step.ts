@@ -58,6 +58,7 @@ interface Input {
   readonly agent: Agent.ID
   readonly model: SessionRunnerModel.Resolved
   readonly prepared: Omit<SessionModelRequest.Prepared, "event">
+  readonly remainingToolCalls?: number
   /** Set when this attempt runs because an earlier one in the step scheduled a retry. */
   readonly retryAttempt?: number
   readonly retry: (
@@ -131,9 +132,11 @@ export const make = Effect.gen(function* () {
     // The daemon ticket, or with full_codemode a planned Code Mode handoff that issued no ticket: either leaves the
     // interrupted step as a crash would for the next server to settle.
     const handingOff = () => input.handoffPrepared?.() === true || input.codeModeHandoffPrepared?.() === true
-    const executeTool = (call: ToolCall, cancel: Cancel) => {
+    const executeTool = (call: ToolCall, cancel: Cancel, index: number) => {
       if (input.prepared.request.toolChoice?.type === "none")
-        return new Tool.Error({ message: "Tools are disabled after the maximum agent steps" })
+        return new Tool.Error({ message: "Tools are disabled for this response" })
+      if (input.remainingToolCalls !== undefined && index >= input.remainingToolCalls)
+        return new Tool.Error({ message: "Tool call budget exhausted. Report findings without further tools." })
       return input.prepared.executeTool({
         sessionID: input.sessionID,
         agent: input.agent,
@@ -161,11 +164,13 @@ export const make = Effect.gen(function* () {
             firstOutputAt = yield* Clock.currentTimeMillis
           if (event.type !== "tool-call" || event.providerExecuted) return
           const cancel = makeCancel()
+          // Reserve in stream order before forking, independent of which sibling starts or finishes first.
+          const index = toolRuns.length
           toolRuns.push({
             call: event,
             cancel,
             fiber: yield* Effect.uninterruptibleMask((restore) =>
-              restore(executeTool(event, cancel)).pipe(
+              restore(executeTool(event, cancel, index)).pipe(
                 Effect.flatMap(toolOutput.truncate),
                 Effect.flatMap((outcome) => {
                   if (input.endsTurnTool !== undefined && event.name === input.endsTurnTool) endsTurn = true

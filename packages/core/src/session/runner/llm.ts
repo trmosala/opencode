@@ -25,7 +25,7 @@ import { SessionModelTransport } from "../model-transport.js"
 import { SessionMessage } from "../message.js"
 import { SessionSchema } from "../schema.js"
 import { SessionStore } from "../store.js"
-import { SessionMessageTable } from "../sql.js"
+import { SessionMessageTable, SessionPartTable } from "../sql.js"
 import { SessionTitle } from "../title.js"
 import { ThinkingSignature } from "../thinking-signature.js"
 import { toSessionError } from "../to-session-error.js"
@@ -247,6 +247,51 @@ const layer = Layer.effect(
       return selected
     })
 
+    const childToolAllowance = Effect.fnUntraced(function* (loaded: SessionContext.Loaded) {
+      if (loaded.session.parentID === undefined) return
+      const prompt = loaded.messages.findLast((message) => message.type === "user")
+      if (prompt?.metadata?.subagentReportOnly === true) return "report" as const
+      if (prompt && prompt.metadata?.subagentMaxToolCalls === undefined) return
+
+      // Compaction may hide both the prompt and earlier calls. Only delivered user messages reset the allowance.
+      const last = yield* db
+        .select({
+          seq: SessionMessageTable.seq,
+          report: sql<string | null>`json_type(${SessionMessageTable.data}, '$.metadata.subagentReportOnly')`,
+          budget: sql<number | null>`case when json_type(${SessionMessageTable.data}, '$.metadata.subagentMaxToolCalls') = 'integer' then json_extract(${SessionMessageTable.data}, '$.metadata.subagentMaxToolCalls') end`,
+        })
+        .from(SessionMessageTable)
+        .where(and(eq(SessionMessageTable.session_id, loaded.session.id), eq(SessionMessageTable.type, "user")))
+        .orderBy(desc(SessionMessageTable.seq))
+        .limit(1)
+        .get()
+        .pipe(Effect.orDie)
+      if (last?.report === "true") return "report" as const
+      if (!last || last.budget === null || last.budget < 1 || last.budget > 100) return
+
+      // Tool.Called sets time.ran before execution. Charge failed and interrupted local attempts too.
+      // Like SessionHistory.withParts, include both split and inline content, even on the same message.
+      const scope = sql`message.session_id = ${loaded.session.id} AND message.type = 'assistant' AND message.seq > ${last.seq}`
+      const used = yield* db
+        .get<{ calls: number }>(
+          sql`
+            SELECT count(*) AS calls FROM (
+              SELECT part.data AS data
+              FROM ${SessionMessageTable} AS message
+              JOIN ${SessionPartTable} AS part ON part.message_id = message.id
+              WHERE ${scope} AND part.type = 'tool'
+              UNION ALL
+              SELECT content.value AS data
+              FROM ${SessionMessageTable} AS message, json_each(message.data, '$.content') AS content
+              WHERE ${scope} AND content.type = 'object' AND json_extract(content.value, '$.type') = 'tool'
+            )
+            WHERE json_extract(data, '$.time.ran') IS NOT NULL AND json_extract(data, '$.executed') IS NOT 1
+          `,
+        )
+        .pipe(Effect.orDie)
+      return Math.max(0, last.budget - (used?.calls ?? 0))
+    })
+
     /** Owns logical Step policy; each attempt owns its streaming, tools, and durable settlement. */
     const runStep = Effect.fn("SessionRunner.runStep")(function* (
       first: SessionContext.Loaded,
@@ -275,6 +320,12 @@ const layer = Layer.effect(
         }
         yield* compaction.precompute(Effect.succeed(loaded), estimate)
         const stepLimitReached = loaded.agent.info.steps !== undefined && step >= loaded.agent.info.steps
+        const allowance = yield* childToolAllowance(loaded)
+        const finalPrompt = stepLimitReached
+          ? MAX_STEPS_PROMPT
+          : allowance === 0
+            ? "Tool call budget exhausted. Respond in text with findings, evidence and unfinished work."
+            : undefined
         const transcript = SessionModelRequest.baseTranscript({
           agent: loaded.agent.info,
           model: loaded.model,
@@ -289,11 +340,9 @@ const layer = Layer.effect(
             model: loaded.model,
             tools: loaded.tools,
             system: transcript.system,
-            messages: stepLimitReached
-              ? [...transcript.messages, Message.assistant(MAX_STEPS_PROMPT)]
-              : transcript.messages,
+            messages: finalPrompt ? [...transcript.messages, Message.assistant(finalPrompt)] : transcript.messages,
             // Keep tool definitions on the final Step to preserve the provider's cached prefix.
-            toolChoice: stepLimitReached ? "none" : undefined,
+            toolChoice: finalPrompt || allowance === "report" ? "none" : undefined,
             webSocket: "session",
             inputTokens: estimate,
           })
@@ -332,6 +381,7 @@ const layer = Layer.effect(
               executeTool: (call) => plugins.awaitActivation.pipe(Effect.andThen(prepared.executeTool(call))),
             },
             ...(endsTurnTool === undefined ? {} : { endsTurnTool }),
+            remainingToolCalls: allowance === "report" ? 0 : allowance,
             retryAttempt,
             retry: (cause, error, proposed) =>
               retry.decide({
