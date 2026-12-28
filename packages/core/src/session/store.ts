@@ -153,6 +153,16 @@ const layer = Layer.effect(
     const messageRow = (messageID: SessionMessage.ID) =>
       db.select().from(SessionMessageTable).where(eq(SessionMessageTable.id, messageID)).get().pipe(Effect.orDie)
 
+    // Legacy runners persisted this exact notice without marking it as a continuation.
+    const legacyNotice =
+      "Your last response hit the output token limit (stop reason: length). Do not apologize, recap, or repeat yourself. Break the remaining work into smaller pieces."
+    const legacyContinuation = sql`json_extract(${SessionMessageTable.data}, '$.text') is ${legacyNotice} and (
+      select previous.type = 'assistant' and json_extract(previous.data, '$.finish') is 'length'
+      from ${SessionMessageTable} as previous
+      where previous.session_id = ${SessionMessageTable.session_id} and previous.seq < ${SessionMessageTable.seq}
+      order by previous.seq desc limit 1
+    ) is 1`
+
     // A queued synthetic assignment can advance the claim within one execution.
     // Only recovery may look back before a restart to find interrupted output.
     const reportBoundary = Effect.fnUntraced(function* (sessionID: Session.ID, startedSeq: number, recovery: boolean) {
@@ -166,11 +176,12 @@ const layer = Layer.effect(
             lt(SessionMessageTable.seq, startedSeq),
             or(
               inArray(SessionMessageTable.type, ["idle", "user"]),
-              // Older claims lost the delivery mode. Only cross a synthetic prompt if it is a known restart notice.
+              // Older claims lost the delivery mode. Only cross known notices within the assignment.
               and(
                 isNull(SessionTable.claim_started_seq),
                 eq(SessionMessageTable.type, "synthetic"),
                 sql`json_extract(${SessionMessageTable.data}, '$.metadata.notice') is not 'restart'`,
+                sql`not (${legacyContinuation})`,
               ),
             ),
           ),
