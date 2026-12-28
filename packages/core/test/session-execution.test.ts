@@ -253,10 +253,11 @@ describe("SessionExecution lifecycle", () => {
     }),
   )
 
-  for (const scenario of ["direct", "background", "cancelled", "resumed", "upgraded"] as const) {
+  for (const scenario of ["direct", "background", "cancelled", "resumed", "upgraded", "upgraded-queued"] as const) {
     it.effect(`recovers persisted findings after restart: ${scenario}`, () =>
       Effect.gen(function* () {
-        const resumes = scenario === "resumed" || scenario === "upgraded"
+        const upgraded = scenario === "upgraded" || scenario === "upgraded-queued"
+        const resumes = scenario === "resumed" || upgraded
         const database = yield* Database.Service
         const bus = yield* Bus.Service
         const parent = Session.ID.make("ses_report_parent")
@@ -267,9 +268,9 @@ describe("SessionExecution lifecycle", () => {
         yield* bus.publish(
           SessionEvent.Execution.Started,
           { sessionID: child },
-          { commit: (seq) => store.claim(child, scenario === "upgraded" ? undefined : seq) },
+          { commit: (seq) => store.claim(child, upgraded ? undefined : seq) },
         )
-        if (scenario === "upgraded") {
+        if (upgraded) {
           yield* bus.publish(SessionEvent.AgentSelected, { sessionID: child, agent: Agent.ID.make("explore") })
           yield* bus.publish(SessionEvent.ModelSelected, {
             sessionID: child,
@@ -297,6 +298,10 @@ describe("SessionExecution lifecycle", () => {
           ordinal: 1,
           text: "Startup finding",
         })
+        if (scenario === "upgraded-queued") {
+          // Pre-upgrade synthetic messages retained no delivery mode or claim start.
+          yield* bus.publish(SessionEvent.Synthetic, { sessionID: child, text: "Inspect shutdown" })
+        }
         const notificationID = SessionMessage.ID.create()
         const background = scenario === "background" || scenario === "cancelled"
         if (background) {
@@ -352,14 +357,20 @@ describe("SessionExecution lifecycle", () => {
         expect(notices[0]).toMatchObject({
           ...(background ? { id: notificationID } : {}),
           payload: {
-            text: expect.stringContaining("Startup finding"),
+            text:
+              scenario === "upgraded-queued"
+                ? expect.not.stringContaining("Startup finding")
+                : expect.stringContaining("Startup finding"),
             metadata: {
               state: scenario === "cancelled" ? "cancelled" : "error",
-              report: {
-                availability: "partial",
-                messageID: assistantMessageID,
-                route: { agent: "explore", model: { id: "original" } },
-              },
+              report:
+                scenario === "upgraded-queued"
+                  ? { availability: "none" }
+                  : {
+                      availability: "partial",
+                      messageID: assistantMessageID,
+                      route: { agent: "explore", model: { id: "original" } },
+                    },
             },
           },
         })

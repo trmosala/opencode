@@ -164,7 +164,15 @@ const layer = Layer.effect(
           and(
             eq(SessionMessageTable.session_id, SessionTable.id),
             lt(SessionMessageTable.seq, startedSeq),
-            inArray(SessionMessageTable.type, ["idle", "user"]),
+            or(
+              inArray(SessionMessageTable.type, ["idle", "user"]),
+              // Older claims lost the delivery mode. Only cross a synthetic prompt if it is a known restart notice.
+              and(
+                isNull(SessionTable.claim_started_seq),
+                eq(SessionMessageTable.type, "synthetic"),
+                sql`json_extract(${SessionMessageTable.data}, '$.metadata.notice') is not 'restart'`,
+              ),
+            ),
           ),
         )
         .where(and(eq(SessionTable.id, sessionID), isNotNull(SessionTable.time_suspended)))
@@ -175,25 +183,7 @@ const layer = Layer.effect(
       if (!boundary) return startedSeq
       if (!recovery) return Math.max(startedSeq, boundary.start ?? startedSeq)
       if (boundary.start != null) return Math.max(boundary.start, boundary.seq ?? boundary.start)
-      if (boundary.seq != null) return boundary.seq
-
-      // A pre-upgrade claim can lack both markers on its first synthetic turn.
-      // Only widen recovery if that input preceded any assistant output.
-      const first = yield* db
-        .select({ type: SessionMessageTable.type, seq: SessionMessageTable.seq })
-        .from(SessionMessageTable)
-        .where(
-          and(
-            eq(SessionMessageTable.session_id, sessionID),
-            lt(SessionMessageTable.seq, startedSeq),
-            inArray(SessionMessageTable.type, ["synthetic", "assistant"]),
-          ),
-        )
-        .orderBy(asc(SessionMessageTable.seq))
-        .limit(1)
-        .get()
-        .pipe(Effect.orDie)
-      return first?.type === "synthetic" ? first.seq : startedSeq
+      return boundary.seq ?? startedSeq
     })
 
     return Service.of({
