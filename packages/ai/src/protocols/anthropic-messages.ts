@@ -522,6 +522,7 @@ interface ParserState {
   readonly provider: LLMRequest["model"]["provider"]
   readonly compactions: Readonly<Record<number, string | null>>
   readonly providerMetadataKey: string
+  readonly temporaryHistory: boolean
   readonly tools: ToolStream.State<number>
   // `streamed` once a `signature_delta` arrived: the first replaces the `content_block_start` signature, later ones append.
   readonly reasoningSignatures: Readonly<Record<number, { readonly signature: string; readonly streamed: boolean }>>
@@ -548,6 +549,12 @@ const cacheControl = (breakpoints: Cache.Breakpoints, cache: CacheHint | undefin
 }
 
 const providerMetadata = (key: string, metadata: Record<string, unknown>): ProviderMetadata => ({ [key]: metadata })
+
+const reasoningMetadata = (state: ParserState, metadata: Record<string, unknown>) =>
+  providerMetadata(
+    state.providerMetadataKey,
+    state.temporaryHistory ? { ...metadata, temporaryHistory: true } : metadata,
+  )
 
 const signatureFromMetadata = (metadata: ProviderMetadata | undefined, key: string): string | undefined => {
   const provider = metadata?.[key]
@@ -906,6 +913,7 @@ const lowerMessages = Effect.fnUntraced(function* (request: LLMRequest, breakpoi
           continue
         }
         if (part.type === "reasoning") {
+          if (part.providerMetadata?.[providerMetadataKey]?.temporaryHistory === true) continue
           // A signature marks visible thinking; only signature-less parts carrying
           // redactedData round-trip as opaque redacted_thinking blocks.
           const signature = part.encrypted ?? signatureFromMetadata(part.providerMetadata, providerMetadataKey)
@@ -1249,9 +1257,7 @@ const onContentBlockStart = (
     const events: StreamEvent[] = []
     const id = `reasoning-${event.index ?? 0}`
     const metadata =
-      block.signature === undefined
-        ? undefined
-        : providerMetadata(state.providerMetadataKey, { signature: block.signature })
+      block.signature === undefined ? undefined : reasoningMetadata(state, { signature: block.signature })
     const lifecycle = Lifecycle.reasoningStart(state.lifecycle, events, id, metadata)
     return [
       {
@@ -1280,7 +1286,7 @@ const onContentBlockStart = (
           state.lifecycle,
           events,
           `reasoning-${event.index ?? 0}`,
-          providerMetadata(state.providerMetadataKey, { redactedData: block.data }),
+          reasoningMetadata(state, { redactedData: block.data }),
         ),
       },
       events,
@@ -1393,7 +1399,7 @@ const onContentBlockStop = Effect.fnUntraced(function* (state: ParserState, even
         Lifecycle.textEnd(state.lifecycle, events, `text-${event.index}`),
         events,
         `reasoning-${event.index}`,
-        signature === undefined ? undefined : providerMetadata(state.providerMetadataKey, { signature }),
+        signature === undefined ? undefined : reasoningMetadata(state, { signature }),
       )
   events.push(...resultEvents)
   const reasoningSignatures = { ...state.reasoningSignatures }
@@ -1452,7 +1458,7 @@ const onMessageStop = Effect.fnUntraced(function* (state: ParserState) {
         current,
         events,
         `reasoning-${index}`,
-        providerMetadata(state.providerMetadataKey, { signature: reasoning.signature }),
+        reasoningMetadata(state, { signature: reasoning.signature }),
       ),
     lifecycle,
   )
@@ -1581,6 +1587,10 @@ export const protocol = Protocol.make({
       provider: request.model.provider,
       compactions: {},
       providerMetadataKey: Api.record(request.model.api).metadataKey ?? request.model.provider,
+      // Thinking from this response is bound to a prefix that disappears on the next request.
+      temporaryHistory: request.messages.some(
+        (message) => message.role === "user" && message.providerMetadata?.opencode?.temporary === true,
+      ),
       tools: ToolStream.empty<number>(),
       reasoningSignatures: {},
       lifecycle: Lifecycle.initial(),

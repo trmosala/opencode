@@ -1191,6 +1191,48 @@ describe("Anthropic Messages route", () => {
     }),
   )
 
+  it.effect("keeps the report without replaying thinking bound to a temporary instruction", () =>
+    Effect.gen(function* () {
+      const fable = anthropicModel("claude-fable-5-1")
+      const task = Message.user("Inspect startup")
+      const instruction = Message.make({
+        role: "user",
+        content: "Tool call budget exhausted. Report findings.",
+        providerMetadata: { opencode: { temporary: true } },
+      })
+      const body = sseEvents(
+        { type: "message_start", message: { usage: { input_tokens: 5 } } },
+        { type: "content_block_start", index: 0, content_block: { type: "thinking", thinking: "Checking" } },
+        { type: "content_block_delta", index: 0, delta: { type: "signature_delta", signature: "report_sig" } },
+        { type: "content_block_stop", index: 0 },
+        { type: "content_block_start", index: 1, content_block: { type: "redacted_thinking", data: "opaque" } },
+        { type: "content_block_stop", index: 1 },
+        { type: "content_block_start", index: 2, content_block: { type: "text", text: "" } },
+        { type: "content_block_delta", index: 2, delta: { type: "text_delta", text: "Startup verified." } },
+        { type: "content_block_stop", index: 2 },
+        { type: "message_delta", delta: { stop_reason: "end_turn" }, usage: { output_tokens: 5 } },
+        { type: "message_stop" },
+      )
+      const report = yield* generateResponse(ai.request({ model: fable, messages: [task, instruction] })).pipe(
+        Effect.provide(fixedResponse(body)),
+      )
+      const thinking = { type: "adaptive", block_binding: { prefix_mismatch_behavior: "error" } } as const
+      const next = yield* compileRequest(
+        ai.request({
+          model: fable,
+          messages: [task, report.message, Message.user("Inspect shutdown")],
+          native: { thinking },
+          cache: "none",
+        }),
+      )
+      expect(next.body.thinking).toEqual(thinking)
+      expect(next.body.messages[1]).toEqual({
+        role: "assistant",
+        content: [{ type: "text", text: "Startup verified." }],
+      })
+    }),
+  )
+
   it.effect("round-trips redacted thinking as redacted_thinking blocks", () =>
     Effect.gen(function* () {
       const prepared = yield* compileRequest(
